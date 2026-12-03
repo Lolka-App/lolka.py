@@ -453,3 +453,21 @@ async def test_assignment_from_another_thread_does_not_deliver_twice():
     await wait_for(lambda: "p1" in got)
     await asyncio.sleep(0.1)
     assert sorted(got) == ["p1", "p2"]
+
+
+async def test_same_bound_method_assigned_twice_does_not_replay():
+    from .test_webrtc import _QueueTrack
+
+    class Cog:
+        def __init__(self):
+            self.got = []
+
+        def on_track(self, track, uid, pid):
+            self.got.append(pid)
+
+    vc, _ = make_vc()
+    cog = Cog()
+    vc._handle_track(_QueueTrack(), 9, "p1")
+    vc.on_receive_track = cog.on_track
+    vc.on_receive_track = cog.on_track  # a new bound-method object each time
+    assert cog.got == ["p1"]

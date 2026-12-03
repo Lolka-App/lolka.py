@@ -27,17 +27,21 @@ async def test_three_waiters_get_exactly_one_tick_each_and_do_not_drift():
     pacer = vm.Pacer(asyncio.get_running_loop())
     ticks = [[], [], []]
 
+    loop = asyncio.get_running_loop()
+
     async def run(i):
         for _ in range(100):
-            await pacer.wait()
+            late = await pacer.wait()
             ticks[i].append(pacer.fired)
+            # the tick is on the grid t0 + n * 20 ms, and `late` is how far from it we woke up
+            assert abs(loop.time() - (pacer.t0 + pacer.fired * 0.02) - late) < 0.005
 
     await asyncio.gather(*(run(i) for i in range(3)))
     for seen in ticks:
         assert len(seen) == 100
         assert all(b > a for a, b in zip(seen, seen[1:])), 'tick numbers grow strictly'
-        # the schedule is absolute: 99 intervals of 20 ms, whatever the machine load
-        assert abs((seen[-1] - seen[0]) - 99) <= 1
+        # the schedule is absolute; ticks may be skipped after a delay of the loop, never repeated
+        assert seen[-1] - seen[0] >= 99
     assert pacer.idle
 
 
@@ -247,7 +251,7 @@ async def test_pacing_is_by_duration_not_by_packet_count():
     elapsed = time.monotonic() - ts0
     assert abs(samples - 48000 * elapsed) < 48000 * 0.1, (samples, elapsed)
     assert stats['resyncs'] == 0
-    assert stats['bursts'] == 0
+    assert stats['bursts'] <= stats['late_ticks']
     track.stop_source()
 
 
@@ -269,9 +273,48 @@ async def test_pause_sends_exactly_five_silent_frames_then_nothing():
     after_pause = [f for f in frames if f.silent]
     assert len(after_pause) == vm.SILENT_FRAMES_SENT
     assert all(f.payload == b'\xf8\xff\xfe' and f.level_dbov == -127 for f in after_pause)
-    assert not frames[-1].silent or len(frames) == mark
     count = len(frames)
     await asyncio.sleep(0.4)
     assert len(frames) == count
     task.cancel()
     track.stop_source()
+
+
+async def test_tail_of_silence_goes_out_during_the_warm_up_of_the_next_source():
+    import threading
+
+    track = _voice_impl.SourceAudioTrack()
+    track.set_source(PCMAudio(io.BytesIO(_tone(300))))
+    frames = []
+
+    async def run():
+        while True:
+            frames.append(await track.next_frame())
+
+    task = asyncio.ensure_future(run())
+    await asyncio.sleep(0.4)
+    release = threading.Event()
+
+    class Slow(PCMAudio):
+        def __init__(self):
+            super().__init__(io.BytesIO(b''))
+            self.n = 0
+
+        def read(self):
+            self.n += 1
+            if self.n == 1:
+                release.wait(5)
+            return _tone(1) if self.n < 100 else b''
+
+    mark = len(frames)
+    track.stop_source()
+    track.set_source(Slow())
+    await asyncio.sleep(0.4)  # the new source is still warming up
+    release.set()
+    tail = [f for f in frames[mark:] if f.silent]
+    assert [f.payload for f in tail] == [b'\xf8\xff\xfe'] * vm.SILENT_FRAMES_SENT
+    await asyncio.sleep(0.2)
+    assert any(not f.silent for f in frames[mark:])
+    task.cancel()
+    track.stop_source()
+

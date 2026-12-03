@@ -488,18 +488,24 @@ class SourceAudioTrack(MediaStreamTrack):
                 assert pb is not None
                 item = pb.queue.get_nowait()
                 if item is None:
-                    # очередь пуста (читатель не успел): пропуск во времени
-                    if pb.delivered:
-                        self.underruns += 1
-                    self._sent = max(self._sent, due)
-                    continue
-                if isinstance(item, _End):
+                    if not pb.delivered and self._tail_left > 0:
+                        # новый источник ещё прогревается (stop(); play(next)): хвост тишины предыдущего
+                        frame = OpusFrame(SILENT_PACKET, SAMPLES_PER_FRAME, LEVEL_SILENCE, True)
+                        self._tail_left -= 1
+                    else:
+                        # очередь пуста (читатель не успел): пропуск во времени
+                        if pb.delivered:
+                            self.underruns += 1
+                        self._sent = max(self._sent, due)
+                        continue
+                elif isinstance(item, _End):
                     if item.owner is pb:
                         self._end(pb, item.error)
                     continue
-                pb.delivered += 1
-                self._played_samples += item.samples
-                frame = item
+                else:
+                    pb.delivered += 1
+                    self._played_samples += item.samples
+                    frame = item
             frame.timestamp = self._sent
             self._sent += frame.samples
             if frame.silent:
@@ -514,7 +520,7 @@ class SourceAudioTrack(MediaStreamTrack):
             self.packets_sent += 1
             self.bytes_sent += len(frame.payload)
             self._burst_samples += frame.samples
-            if self._burst_samples > SAMPLES_PER_FRAME and not self._burst_counted:
+            if self._burst_samples - frame.samples >= SAMPLES_PER_FRAME and not self._burst_counted:
                 self._burst_counted = True
                 self.bursts += 1
             return frame

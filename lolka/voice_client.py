@@ -310,7 +310,7 @@ class VoiceClient(VoiceProtocol):
         if cb is not None:
             # tracks consumed while there was no callback, or while another one was assigned
             for producer_id, (track, uid, relay, _drain) in list(self._remote_tracks.items()):
-                if self._delivered_to.get(producer_id) is not cb:
+                if self._delivered_to.get(producer_id) != cb:
                     self._deliver(cb, relay.subscribe(track, buffered=False), uid, producer_id)
         conn = self._conn
         if conn is not None:
