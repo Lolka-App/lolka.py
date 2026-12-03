@@ -52,7 +52,18 @@ class FakeConn:
         self.out_track = kwargs.get("out_track") or _voice_impl.SourceAudioTrack()
         self.started = False
         self.closed = False
+        self.receive_requests = 0
+        # participants that are already in the channel: handed over when receiving is turned on
+        self.participants = []
         FakeConn.instances.append(self)
+
+    def request_receive(self):
+        self.receive_requests += 1
+        for track, uid, pid in self.participants:
+            self.kwargs["on_receive_track"](track, uid, pid)
+
+    def stats(self):
+        return {"packets_sent": 0, "receiving": self.receive_requests > 0, "consumers": 0}
 
     async def start(self):
         self.started = True
@@ -289,7 +300,7 @@ async def test_voice_client_keeps_the_discord_py_public_api():
         "latency", "average_latency", "guild", "user", "source",
         "session_id", "token", "endpoint", "ssrc", "mode", "secret_key", "ws",
         "timeout", "voice_privacy_code", "supported_modes", "warn_nacl", "warn_dave",
-        "checked_add", "send_audio_packet", "on_voice_state_update",
+        "checked_add", "send_audio_packet", "on_voice_state_update", "stats", "on_receive_track",
         "on_voice_server_update", "cleanup",
     ):
         assert hasattr(voice_client_module.VoiceClient, name), name
@@ -314,3 +325,103 @@ async def test_play_without_a_connection_raises_client_exception():
     vc._conn = None
     with pytest.raises(lolka.ClientException, match="Not connected"):
         vc.play(PCMAudio(io.BytesIO(b"\x00" * FRAME_BYTES)))
+
+
+async def test_receiving_is_off_by_default():
+    vc, _ = make_vc()
+    assert vc._conn.kwargs["receive"] is False
+    assert vc._conn.receive_requests == 0
+    assert vc.on_receive_track is None
+
+
+async def test_assigning_on_receive_track_after_connect_turns_receiving_on_and_hands_over_the_present():
+    from .test_webrtc import _QueueTrack
+
+    vc, _ = make_vc()
+    conn = vc._conn
+    conn.participants = [(_QueueTrack(), 5, "p1"), (_QueueTrack(), 6, "p2")]
+    got = []
+    vc.on_receive_track = lambda track, uid, pid: got.append((uid, pid))
+    assert conn.receive_requests == 1
+    assert sorted(got) == [(5, "p1"), (6, "p2")]
+    # a second assignment is harmless (idempotent on the connection)
+    vc.on_receive_track = lambda track, uid, pid: None
+    assert conn.receive_requests == 2
+
+
+async def test_assigning_none_does_not_turn_receiving_on():
+    vc, _ = make_vc()
+    vc.on_receive_track = None
+    assert vc._conn.receive_requests == 0
+
+
+async def test_callback_assigned_after_receiving_was_on_gets_the_known_tracks():
+    from .test_webrtc import _QueueTrack
+
+    vc, _ = make_vc()
+    vc._handle_track(_QueueTrack(), 9, "known")
+    got = []
+    vc.on_receive_track = lambda track, uid, pid: got.append(pid)
+    assert got == ["known"]
+
+
+async def test_on_receive_track_can_be_assigned_from_another_thread():
+    vc, _ = make_vc()
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, lambda: setattr(vc, "on_receive_track", lambda *a: None))
+    await wait_for(lambda: vc._conn.receive_requests == 1)
+
+
+async def test_migration_keeps_receiving_only_when_it_is_needed():
+    vc, _ = make_vc()
+    await vc.on_voice_server_update(vserveru("t2", "ep2"))
+    await wait_for(lambda: len(FakeConn.instances) == 2 and FakeConn.instances[1].started)
+    assert FakeConn.instances[1].kwargs["receive"] is False
+
+    vc.on_receive_track = lambda *a: None
+    await vc.on_voice_server_update(vserveru("t3", "ep3"))
+    await wait_for(lambda: len(FakeConn.instances) == 3 and FakeConn.instances[2].started)
+    assert FakeConn.instances[2].kwargs["receive"] is True
+
+    vc.on_receive_track = None
+    await vc.on_voice_server_update(vserveru("t4", "ep4"))
+    await wait_for(lambda: len(FakeConn.instances) == 4 and FakeConn.instances[3].started)
+    assert FakeConn.instances[3].kwargs["receive"] is False
+
+
+async def test_pause_and_resume_work_from_another_thread():
+    vc, _ = make_vc()
+    vc.play(PCMAudio(io.BytesIO(b"\x00" * FRAME_BYTES * 50)))
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, vc.pause)
+    assert vc.is_paused()
+    await loop.run_in_executor(None, vc.resume)
+    assert vc.is_playing() and not vc.is_paused()
+    vc.stop()
+
+
+async def test_play_parameters_reach_the_encoder():
+    vc, _ = make_vc()
+    vc.play(
+        PCMAudio(io.BytesIO(b"\x00" * FRAME_BYTES * 5)),
+        application="voip",
+        bitrate=64,
+        fec=False,
+        expected_packet_loss=0.3,
+        bandwidth="wide",
+        signal_type="voice",
+    )
+    options = vc._conn.out_track._playback.encoder.options
+    assert options.application == "voip"
+    assert options.bitrate == 64000
+    assert options.fec is False
+    assert options.packet_loss == 30
+    assert options.cutoff == 8000
+    vc.stop()
+
+
+async def test_stats_returns_the_connection_counters_or_nothing():
+    vc, _ = make_vc()
+    assert vc.stats()["receiving"] is False
+    vc._conn = None
+    assert vc.stats() == {}

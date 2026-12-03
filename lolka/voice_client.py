@@ -190,14 +190,16 @@ class VoiceClient(VoiceProtocol):
     discord.py's :class:`VoiceClient`, so existing bots keep working after
     ``import lolka as discord``.
 
-    Warning
-    --------
-    In order to play Opus based AudioSources (``is_opus()`` returns ``True``, e.g.
-    :class:`FFmpegOpusAudio`) you must have the libopus library available (it is
-    loaded automatically when it can be found; bundled on Windows, on Linux install
-    e.g. ``apt install libopus0``): they are decoded to PCM first. PCM based
-    AudioSources (:class:`FFmpegPCMAudio`) do not need libopus, audio is encoded to
-    Opus by aiortc before it is sent.
+    Audio is sent without extra work wherever possible: Opus based AudioSources
+    (``is_opus()`` returns ``True``, e.g. :class:`FFmpegOpusAudio`) are sent as is,
+    without decoding or re-encoding. PCM based AudioSources
+    (:class:`FFmpegPCMAudio`) are encoded to Opus exactly once with the parameters
+    given to :meth:`play`. The libopus library is not required. Nothing is sent
+    while nothing is playing, while paused and during digital silence.
+
+    Receiving other participants' audio is off until it is asked for: assigning
+    :attr:`on_receive_track` turns it on (it stays on until the end of the session).
+    Without it the client does not create a receiving transport at all.
 
     Attributes
     -----------
@@ -216,7 +218,8 @@ class VoiceClient(VoiceProtocol):
         callback may be a coroutine function. The track only delivers frames from
         the moment it was handed over and keeps just the latest frame, so read it
         (``await track.recv()`` in a loop until ``MediaStreamError``) or call
-        ``track.stop()`` when you are not interested in it.
+        ``track.stop()`` when you are not interested in it. Assigning a callback turns
+        receiving on; participants already in the channel are handed over right away.
     """
 
     channel: VocalGuildChannel
@@ -266,11 +269,50 @@ class VoiceClient(VoiceProtocol):
         self._left: asyncio.Event = asyncio.Event()
         self._leave_wait: float = 1.5
 
-        #: user callback for incoming tracks (track, user_id, producer_id)
-        self.on_receive_track: Optional[Callable[[Any, Any, Any], Any]] = None
+        self._on_receive_track: Optional[Callable[[Any, Any, Any], Any]] = None
 
         # producer_id -> (track, user_id, relay, drain task)
         self._remote_tracks: dict[str, tuple[Any, Any, Any, asyncio.Task]] = {}
+
+    @property
+    def on_receive_track(self) -> Optional[Callable[[Any, Any, Any], Any]]:
+        """Optional[Callable]: callback ``(track, user_id, producer_id)`` for incoming audio tracks.
+
+        Assigning a callback turns receiving on; see the class documentation.
+        """
+        return self._on_receive_track
+
+    @on_receive_track.setter
+    def on_receive_track(self, callback: Optional[Callable[[Any, Any, Any], Any]]) -> None:
+        had_callback = self._on_receive_track is not None
+        self._on_receive_track = callback
+        if callback is None:
+            return
+        self._call_in_loop(self._want_receive, not had_callback)
+
+    def _call_in_loop(self, func: Callable[..., Any], *args: Any) -> None:
+        try:
+            in_loop = asyncio.get_running_loop() is self.loop
+        except RuntimeError:
+            in_loop = False
+        if in_loop:
+            func(*args)
+        else:
+            self.loop.call_soon_threadsafe(func, *args)
+
+    def _receive_wanted(self) -> bool:
+        return self._on_receive_track is not None
+
+    def _want_receive(self, deliver_existing: bool = False) -> None:
+        """Turn receiving on in the live session (runs in the event loop)."""
+        cb = self._on_receive_track
+        if deliver_existing and cb is not None:
+            # tracks consumed while there was no callback (receiving was already on for another reason)
+            for producer_id, (track, uid, relay, _drain) in list(self._remote_tracks.items()):
+                self._call_receive_callback(cb, relay.subscribe(track, buffered=False), uid, producer_id)
+        conn = self._conn
+        if conn is not None:
+            conn.request_receive()
 
     # tasks
 
@@ -418,6 +460,7 @@ class VoiceClient(VoiceProtocol):
             token,
             on_receive_track=self._handle_track,
             out_track=out_track,
+            receive=self._receive_wanted(),
             on_closed=lambda reason: self._spawn(self._on_conn_closed(conn, reason), name='voice-conn-closed'),
             on_track_ended=self._forget_producer,
             request_timeout=self._request_timeout,
@@ -537,11 +580,14 @@ class VoiceClient(VoiceProtocol):
         self._remote_tracks[producer_id] = (track, uid, relay, drain)
         track.on('ended', lambda: self._forget_track(producer_id, track))
 
-        cb = self.on_receive_track
+        cb = self._on_receive_track
         if cb is not None:
-            result = cb(relay.subscribe(track, buffered=False), user_id, producer_id)
-            if inspect.isawaitable(result):
-                self._spawn(result, name=f'voice-on-receive-track: {producer_id}')
+            self._call_receive_callback(cb, relay.subscribe(track, buffered=False), user_id, producer_id)
+
+    def _call_receive_callback(self, cb: Callable[..., Any], track: Any, user_id: Any, producer_id: Any) -> None:
+        result = cb(track, user_id, producer_id)
+        if inspect.isawaitable(result):
+            self._spawn(result, name=f'voice-on-receive-track: {producer_id}')
 
     async def _drain(self, proxy: Any) -> None:
         try:
@@ -663,11 +709,11 @@ class VoiceClient(VoiceProtocol):
         ``source.cleanup()``, and may be delayed by up to 2 seconds if
         ``source.read()`` hangs. It may call :meth:`play` again.
 
-        The audio is fed into the WebRTC send track and (re)encoded to Opus by
-        aiortc, then streamed. The Opus encoder parameters
-        (``application``, ``bitrate``, ``fec``, ``expected_packet_loss``,
-        ``bandwidth``, ``signal_type``) are accepted for discord.py API
-        compatibility but are managed by aiortc for this transport.
+        Opus based sources (``is_opus()``, e.g. :class:`FFmpegOpusAudio`) are sent
+        as is, without decoding or re-encoding; the encoder parameters below do not
+        apply to them. PCM based sources are encoded to Opus once, with the
+        parameters below (``signal_type`` is accepted for discord.py API
+        compatibility but is not used by this transport).
 
         Parameters
         -----------
@@ -682,8 +728,6 @@ class VoiceClient(VoiceProtocol):
         -------
         ClientException
             Already playing audio or not connected.
-        OpusNotLoaded
-            The source is Opus based (``is_opus()``) and libopus is not available.
         TypeError
             Source is not a :class:`AudioSource` or after is not a callable.
         """
@@ -709,7 +753,17 @@ class VoiceClient(VoiceProtocol):
         track = conn.out_track if conn else None
         if track is None:
             raise ClientException('Not connected to voice.')
-        track.set_source(source, _after)
+        track.set_source(
+            source,
+            _after,
+            {
+                'application': application,
+                'bitrate': bitrate,
+                'fec': fec,
+                'expected_packet_loss': expected_packet_loss,
+                'bandwidth': bandwidth,
+            },
+        )
 
     def is_playing(self) -> bool:
         """Indicates if we're currently playing audio."""
@@ -733,8 +787,24 @@ class VoiceClient(VoiceProtocol):
         if track is not None:
             track.stop_source()
 
+    def stats(self) -> dict:
+        """Counters of the outgoing audio stream and the receiving state.
+
+        Returns
+        --------
+        :class:`dict`
+            ``packets_sent``, ``bytes_sent``, ``underruns``, ``late_ticks``, ``bursts``,
+            ``resyncs``, ``silent_skipped``, ``receiving`` (whether other participants'
+            audio is received) and ``consumers`` (their number). Empty when not connected.
+        """
+        conn = self._conn
+        return conn.stats() if conn is not None else {}
+
     def pause(self) -> None:
-        """Pauses the audio playing."""
+        """Pauses the audio playing.
+
+        Nothing is sent while paused, so the speaking indicator goes out.
+        """
         conn = self._conn
         track = conn.out_track if conn else None
         if track is not None:

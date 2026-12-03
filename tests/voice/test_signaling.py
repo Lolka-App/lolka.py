@@ -168,6 +168,7 @@ async def make_conn(server, **kwargs):
     )
     conn.recv_transport = FakeTransport()
     conn._started = True
+    conn._receiving = True
     return conn, events
 
 
@@ -320,6 +321,7 @@ async def test_kicked_during_start_is_reported_after_start(server):
     conn._notify_closed("kicked")
     assert events.closed == []
     conn._started = True
+    conn._receiving = True
     conn._notify_closed(conn._pending_close)
     assert events.closed == ["kicked"]
     await conn.close()
@@ -331,3 +333,168 @@ async def test_reader_cancel_does_not_report_disconnect(server):
     await asyncio.sleep(0.1)
     assert events.closed == []
     await conn.close()
+
+
+class FakeSendTransport:
+    id = "send-transport"
+
+    def __init__(self):
+        self.handlers = {}
+
+    def on(self, name):
+        def register(func):
+            self.handlers[name] = func
+            return func
+
+        return register
+
+
+class FakeRtpParameters:
+    def __init__(self, codecs):
+        self._codecs = codecs
+
+    def model_dump(self, **kwargs):
+        return {
+            "codecs": self._codecs,
+            "headerExtensions": [{"uri": "urn:ietf:params:rtp-hdrext:ssrc-audio-level", "id": 1}],
+            "encodings": [{"ssrc": 1234}],
+        }
+
+
+@pytest.fixture
+def _plain_models(monkeypatch):
+    monkeypatch.setattr(_voice_impl, "IceParameters", lambda **kw: kw)
+    monkeypatch.setattr(_voice_impl, "DtlsParameters", lambda **kw: kw)
+    monkeypatch.setattr(_voice_impl, "IceCandidate", lambda **kw: kw)
+
+
+def _transport_response(transport_id):
+    return {
+        "id": transport_id,
+        "iceParameters": {},
+        "iceCandidates": [],
+        "dtlsParameters": {},
+    }
+
+
+async def test_produce_carries_stereo_dtx_and_fec_and_the_transport_has_no_bwe_and_no_stun(server, _plain_models):
+    conn, _ = await make_conn(server)
+    server.responses["createWebRtcTransport"] = _transport_response("send-transport")
+    server.responses["produce"] = {"id": "producer-1"}
+    transport = FakeSendTransport()
+    created = {}
+
+    def create_send_transport(**kwargs):
+        created.update(kwargs)
+        return transport
+
+    conn.device.createSendTransport = create_send_transport
+    await conn._create_send_transport()
+
+    create = [r for r in server.requests if r["method"] == "createWebRtcTransport"][0]
+    assert create["data"] == {"direction": "send", "bwe": False}
+    assert created["iceServers"] == []
+
+    conn._send_connected.set()
+    opus = {"mimeType": "audio/opus", "payloadType": 100, "clockRate": 48000, "channels": 2,
+            "parameters": {"minptime": 10, "useinbandfec": 0}}
+    other = {"mimeType": "audio/PCMU", "payloadType": 0, "clockRate": 8000}
+    result = await transport.handlers["produce"]("audio", FakeRtpParameters([opus, other]), {"source": "mic"})
+    assert result == "producer-1"
+    produce = [r for r in server.requests if r["method"] == "produce"][0]["data"]
+    params = produce["rtpParameters"]["codecs"][0]["parameters"]
+    assert params == {"minptime": 10, "useinbandfec": 1, "sprop-stereo": 1, "stereo": 1, "usedtx": 1}
+    assert all(type(v) is int for v in params.values())
+    assert "parameters" not in produce["rtpParameters"]["codecs"][1]
+    assert produce["rtpParameters"]["headerExtensions"] == [
+        {"uri": "urn:ietf:params:rtp-hdrext:ssrc-audio-level", "id": 1}
+    ]
+    assert produce["rtpParameters"]["encodings"] == [{"ssrc": 1234}]
+    assert produce["appData"] == {"source": "mic"}
+    assert produce["kind"] == "audio"
+
+
+def _closed_receiving(conn):
+    conn._receiving = False
+    conn.recv_transport = None
+    transport = FakeTransport()
+    transport.on = lambda name: (lambda func: func)
+    created = {}
+
+    def create_recv_transport(**kwargs):
+        created.update(kwargs)
+        return transport
+
+    conn.device.createRecvTransport = create_recv_transport
+    return transport, created
+
+
+async def test_nothing_is_received_until_it_is_requested(server, _plain_models):
+    conn, events = await make_conn(server)
+    _closed_receiving(conn)
+    server.responses["getProducers"] = {"producers": [{"producerId": "p1", "userId": 1, "kind": "audio"}]}
+    await server.notify("newProducer", {"producerId": "p2", "userId": 2, "kind": "audio"})
+    await asyncio.sleep(0.2)
+    assert events.received == []
+    for method in ("createWebRtcTransport", "getProducers", "consume", "resumeConsumer"):
+        assert server.count(method) == 0
+    assert not conn.receiving
+
+
+async def test_enable_receive_creates_the_recv_transport_and_consumes_everyone(server, _plain_models):
+    conn, events = await make_conn(server)
+    transport, created = _closed_receiving(conn)
+    server.responses["createWebRtcTransport"] = _transport_response("recv-transport")
+    server.responses["getProducers"] = {
+        "producers": [
+            {"producerId": "p1", "userId": 1, "kind": "audio"},
+            {"producerId": "pv", "userId": 1, "kind": "video"},
+        ]
+    }
+    await conn.enable_receive()
+    create = [r for r in server.requests if r["method"] == "createWebRtcTransport"]
+    assert [r["data"] for r in create] == [{"direction": "recv", "bwe": False}]
+    assert created["iceServers"] == []
+    assert conn.receiving and conn.recv_transport is transport
+    assert server.count("getProducers") == 1
+    assert server.count("consume") == 1
+    assert server.count("resumeConsumer") == 1
+    assert events.received == ["p1"]
+    assert conn.stats()["receiving"] is True
+    assert conn.stats()["consumers"] == 1
+
+    await server.notify("newProducer", {"producerId": "p2", "userId": 2, "kind": "audio"})
+    await wait_for(lambda: events.received == ["p1", "p2"])
+
+    before = len(server.requests)
+    await conn.enable_receive()
+    await asyncio.gather(conn.enable_receive(), conn.enable_receive())
+    assert len(server.requests) == before
+
+
+async def test_concurrent_enable_receive_creates_one_transport(server, _plain_models):
+    conn, _ = await make_conn(server)
+    _closed_receiving(conn)
+    server.responses["createWebRtcTransport"] = _transport_response("recv-transport")
+    server.delays["createWebRtcTransport"] = 0.1
+    await asyncio.gather(conn.enable_receive(), conn.enable_receive(), conn.enable_receive())
+    assert server.count("createWebRtcTransport") == 1
+
+
+async def test_request_receive_in_a_live_session_enables_it(server, _plain_models):
+    conn, events = await make_conn(server)
+    _closed_receiving(conn)
+    server.responses["createWebRtcTransport"] = _transport_response("recv-transport")
+    server.responses["getProducers"] = {"producers": [{"producerId": "p1", "userId": 1, "kind": "audio"}]}
+    conn.request_receive()
+    conn.request_receive()
+    await wait_for(lambda: events.received == ["p1"])
+    assert server.count("createWebRtcTransport") == 1
+
+
+async def test_stats_without_a_track():
+    conn = VoiceConnection("x", "t")
+    assert conn.stats() == {"receiving": False, "consumers": 0}
+    conn.out_track = SourceAudioTrack()
+    stats = conn.stats()
+    assert stats["packets_sent"] == 0 and stats["receiving"] is False

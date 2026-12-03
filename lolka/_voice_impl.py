@@ -27,17 +27,17 @@ DEALINGS IN THE SOFTWARE.
 # Импортируется ЛЕНИВО из voice_client.py, чтобы `import lolka` не тянул зависимости голоса
 # до первого VoiceClient. Зависимости голоса входят в основной requirements.txt;
 # extra `voice` пустой и оставлен для совместимости.
-# libopus нужна только Opus-источникам (is_opus(): FFmpegOpusAudio) — они декодируются в PCM;
-# PCM-источникам не нужна (кодирование в Opus делает aiortc). На Linux/macOS libopus
-# не входит в поставку, без неё play() Opus-источника бросает OpusNotLoaded.
+# Opus-источники (is_opus(): FFmpegOpusAudio) уходят в SFU как есть, без декодирования и
+# перекодирования; PCM-источники кодируются один раз libopus из PyAV. Системная libopus
+# не нужна. Медиа-примитивы (пейсер, кодер, перехват aiortc) – в lolka/_voice_media.py.
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
-import queue
 import threading
-import time
 from fractions import Fraction
 from typing import Any, Callable, Dict, Optional
 
@@ -52,23 +52,34 @@ from pymediasoup import Device, AiortcHandler
 from pymediasoup.rtp_parameters import RtpCapabilities, RtpParameters
 from pymediasoup.models.transport import IceParameters, IceCandidate, DtlsParameters
 
-from . import opus as _opus
-from .opus import Encoder as _OpusEncoder
-from .player import AudioSource
+from lolka._voice_media import (
+    FRAME_BYTES,
+    LATE_TICK_SECONDS,
+    MAX_BURST,
+    RESYNC_FRAMES,
+    SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
+    SILENT_FRAMES_SENT,
+    EncoderOptions,
+    FrameQueue,
+    OpusFrame,
+    PcmOpusEncoder,
+    get_pacer,
+    install_sender_hook,
+    passthrough_frames,
+)
+from lolka.player import AudioSource
 
 _log = logging.getLogger('lolka.voice')
 
-# 20 мс аудио: 48 кГц, stereo, s16le.
-SAMPLE_RATE = _OpusEncoder.SAMPLING_RATE
-CHANNELS = _OpusEncoder.CHANNELS
-SAMPLES_PER_FRAME = _OpusEncoder.SAMPLES_PER_FRAME
-FRAME_BYTES = _OpusEncoder.FRAME_SIZE
-SILENCE = b'\x00' * FRAME_BYTES
-
-# Сколько 20-мс кадров поток-читатель держит наготове (~160 мс).
-READ_AHEAD_FRAMES = 8
+# Сколько 20-мс кадров поток-читатель держит наготове (500 мс).
+READ_AHEAD_FRAMES = 25
 # Сколько ждать завершения потока-читателя перед вызовом after.
 AFTER_JOIN_TIMEOUT = 2.0
+
+# Параметры Opus-кодека продюсера: sprop-stereo уходит слушателям (по нему они включают
+# стерео), usedtx – мы не шлём пакеты в паузе и тишине.
+OPUS_PRODUCER_PARAMETERS = {'sprop-stereo': 1, 'stereo': 1, 'usedtx': 1, 'useinbandfec': 1}
 
 
 class _End:
@@ -83,12 +94,29 @@ class _End:
         self.owner = owner
 
 
+class _EncoderSlot:
+    """PCM-энкодер трека: создаётся лениво в потоке-читателе и переживает replace_source."""
+
+    def __init__(self, options: EncoderOptions) -> None:
+        self.options = options
+        self._encoder: Optional[PcmOpusEncoder] = None
+        self._lock = threading.Lock()
+
+    def get(self) -> PcmOpusEncoder:
+        with self._lock:
+            if self._encoder is None:
+                self._encoder = PcmOpusEncoder(self.options)
+            return self._encoder
+
+
 class _Playback:
     """Один проигрываемый источник и поток, который его читает.
 
     ``AudioSource.read()``/``cleanup()`` блокирующие (ffmpeg-пайп, сеть), поэтому
-    читаются в отдельном потоке и складываются в ограниченную очередь; ``recv()``
-    трека забирает готовые кадры, не блокируя event loop.
+    читаются в отдельном потоке и складываются в ограниченную очередь уже готовых
+    Opus-кадров; ``next_frame()`` трека забирает их, не блокируя event loop.
+    Opus-источник (``is_opus()``) не декодируется и не кодируется заново; PCM-источник
+    кодируется один раз.
     """
 
     def __init__(
@@ -96,39 +124,31 @@ class _Playback:
         source: AudioSource,
         after: Optional[Callable[[Optional[Exception]], Any]],
         wait_for: Optional['_Playback'] = None,
-        frames: Optional['queue.Queue[Any]'] = None,
+        frames: Optional[FrameQueue] = None,
+        encoder: Optional[_EncoderSlot] = None,
     ) -> None:
-        # Декодер создаём синхронно: если libopus недоступна, OpusNotLoaded
-        # уходит вызывающему play()/set_source, а не умирает в потоке-читателе.
-        self._decoder = _opus.Decoder() if source.is_opus() else None
         self.source = source
         self.after = after
-        self.queue: 'queue.Queue[Any]' = (
-            frames if frames is not None else queue.Queue(maxsize=READ_AHEAD_FRAMES)
-        )
+        self.passthrough = bool(source.is_opus())
+        self.encoder = encoder if encoder is not None else _EncoderSlot(EncoderOptions())
+        self.queue: FrameQueue = frames if frames is not None else FrameQueue(READ_AHEAD_FRAMES)
+        self.delivered = 0
         self.exited = threading.Event()
         self._stop = threading.Event()
         self._cleanup = True
         self._cleaned = False
         self._wait_for = wait_for
-        self._thread = threading.Thread(
-            target=self._run, name='lolka-voice-reader', daemon=True
-        )
+        self._thread = threading.Thread(target=self._run, name='lolka-voice-reader', daemon=True)
         self._thread.start()
 
     def stop(self, cleanup: bool = True) -> None:
         """Попросить поток-читатель выйти; ``cleanup`` — вызвать ``source.cleanup()``."""
         self._cleanup = cleanup
         self._stop.set()
+        self.queue.wake()
 
     def _put(self, item: Any) -> bool:
-        while not self._stop.is_set():
-            try:
-                self.queue.put(item, timeout=0.05)
-                return True
-            except queue.Full:
-                continue
-        return False
+        return self.queue.put(item, self._stop.is_set)
 
     def _do_cleanup(self) -> None:
         if self._cleaned:
@@ -156,13 +176,20 @@ class _Playback:
                 return False
         return not self._stop.is_set()
 
+    def _put_frames(self, frames: Any) -> bool:
+        for frame in frames:
+            if not self._put(frame):
+                return False
+        return True
+
     def _put_pcm(self, pcm: bytes) -> bool:
-        """Нарезать PCM на 20-мс кадры (последний дополнить тишиной)."""
+        """Нарезать PCM на 20-мс кадры (последний дополнить тишиной) и закодировать."""
+        encoder = self.encoder.get()
         for i in range(0, len(pcm), FRAME_BYTES):
             piece = bytes(pcm[i : i + FRAME_BYTES])
             if len(piece) < FRAME_BYTES:
                 piece += b'\x00' * (FRAME_BYTES - len(piece))
-            if not self._put(piece):
+            if not self._put_frames(encoder.encode(piece)):
                 return False
         return True
 
@@ -172,18 +199,22 @@ class _Playback:
                 return
             while not self._stop.is_set():
                 try:
-                    pcm = self.source.read()
-                    if pcm and self._decoder is not None:
-                        pcm = self._decoder.decode(pcm)
-                        if not pcm:
-                            continue
+                    data = self.source.read()
+                    if data:
+                        if self.passthrough:
+                            ok = self._put_frames(passthrough_frames(data))
+                        else:
+                            ok = self._put_pcm(data)
+                        if not ok:
+                            return
+                        continue
+                    if not self.passthrough:
+                        # хвост задержки энкодера
+                        if not self._put_frames(self.encoder.get().flush()):
+                            return
                 except Exception as exc:
                     end = _End(exc, self)
                 else:
-                    if pcm:
-                        if not self._put_pcm(pcm):
-                            return
-                        continue
                     end = _End(None, self)
                 if self._stop.is_set():
                     return
@@ -205,11 +236,11 @@ class _Playback:
 class SourceAudioTrack(MediaStreamTrack):
     """Постоянный исходящий аудио-трек для aiortc.
 
-    Отдаёт 20-мс кадры из активного :class:`AudioSource`; при отсутствии
-    источника (или пока читатель не успел подготовить кадр) — тишину.
-    :meth:`set_source` переключает источник без пересоздания трека/producer, поэтому
-    play()/stop()/смена source дешёвые. Поддерживает как PCM-источники, так и Opus
-    (декодирует в PCM).
+    Отдаёт готовые Opus-кадры из активного :class:`AudioSource` через
+    :meth:`next_frame` (его вызывает перехваченный ``RTCRtpSender``, см.
+    ``install_sender_hook``). Когда ничего не играет, на паузе и в тишине – ни одного
+    пакета. :meth:`set_source` переключает источник без пересоздания трека/producer,
+    поэтому play()/stop()/смена source дешёвые.
 
     Чтение источника идёт в отдельном потоке, ``after`` вызывается тоже вне
     event loop (как у upstream, где это поток плеера). Все методы управления
@@ -223,23 +254,52 @@ class SourceAudioTrack(MediaStreamTrack):
         self._lock = threading.RLock()
         self._playback: Optional[_Playback] = None
         self._paused = False
-        self._samples = 0
-        self._start: Optional[float] = None
-        self._played = 0
+        self._played_samples = 0
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._wake: Optional[asyncio.Event] = None
+        # пейсинг: _sent – сколько сэмплов отправлено (с учётом пропусков во времени),
+        # due – сколько «положено» по часам пейсера
+        self._sent = 0
+        self._realign = True
+        self._burst = 0
+        self._silent_run = 0
+        self.packets_sent = 0
+        self.bytes_sent = 0
+        self.underruns = 0
+        self.late_ticks = 0
+        self.bursts = 0
+        self.resyncs = 0
+        self.silent_skipped = 0
+
+    def _notify(self) -> None:
+        loop, wake = self._loop, self._wake
+        if loop is None or wake is None:
+            return
+        try:
+            loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:  # loop закрыт
+            pass
 
     def set_source(
         self,
         source: AudioSource,
         after: Optional[Callable[[Optional[Exception]], Any]] = None,
+        encoder_options: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Начать проигрывать ``source``; текущий источник (если есть) останавливается."""
+        """Начать проигрывать ``source``; текущий источник (если есть) останавливается.
+
+        ``encoder_options`` – параметры кодирования PCM-источника (``application``,
+        ``bitrate``, ``fec``, ``expected_packet_loss``, ``bandwidth``); Opus-источнику они не нужны.
+        """
+        slot = _EncoderSlot(EncoderOptions.from_dict(encoder_options))
         with self._lock:
             old = self._playback
-            self._playback = _Playback(source, after, wait_for=old)
+            self._playback = _Playback(source, after, wait_for=old, encoder=slot)
             self._paused = False
-            self._played = 0
+            self._played_samples = 0
             if old is not None:
                 old.stop(cleanup=True)
+        self._notify()
         if old is not None:
             self._dispatch_after(old, None)
 
@@ -249,17 +309,16 @@ class SourceAudioTrack(MediaStreamTrack):
         Без ``cleanup()`` прежнего источника (его может оборачивать новый, как в
         ``vc.source = PCMVolumeTransformer(vc.source)``), с сохранением ``after``,
         паузы и счётчика кадров. Прочитанные вперёд кадры прежнего источника доигрываются
-        (теряется максимум кадр, который читался в момент подмены). Новый читатель стартует, только когда прежний вышел из
-        своего последнего ``read()``.
+        (они уже в Opus; теряется максимум кадр, который читался в момент подмены), энкодер
+        переиспользуется. Новый читатель стартует, только когда прежний вышел из своего
+        последнего ``read()``.
         """
         with self._lock:
             old = self._playback
             if old is None:
                 raise ValueError('the client is not playing anything')
             # прочитанные вперёд кадры прежнего читателя переходят новому
-            self._playback = _Playback(
-                source, old.after, wait_for=old, frames=old.queue
-            )
+            self._playback = _Playback(source, old.after, wait_for=old, frames=old.queue, encoder=old.encoder)
             old.stop(cleanup=False)
 
     @property
@@ -277,8 +336,8 @@ class SourceAudioTrack(MediaStreamTrack):
 
     @property
     def played_frames(self) -> int:
-        """Number of 20 ms frames of the current source that have been sent."""
-        return self._played
+        """Number of 20 ms frames of the current source taken from it (silence that is not sent included)."""
+        return self._played_samples // SAMPLES_PER_FRAME
 
     def stop_source(self) -> None:
         """Stop the current source and call its ``after`` callback."""
@@ -288,10 +347,14 @@ class SourceAudioTrack(MediaStreamTrack):
             self._end(pb, None)
 
     def pause(self) -> None:
-        self._paused = True
+        with self._lock:
+            self._paused = True
+        self._notify()
 
     def resume(self) -> None:
-        self._paused = False
+        with self._lock:
+            self._paused = False
+        self._notify()
 
     def stop(self) -> None:
         """Ничего не делает: трек живёт дольше одной WebRTC-сессии.
@@ -305,16 +368,27 @@ class SourceAudioTrack(MediaStreamTrack):
     def end(self) -> None:
         """Окончательно завершить трек (сессия закрывается без переноса трека)."""
         super().stop()
+        self._notify()
 
     def reset_clock(self) -> None:
-        """Сбросить отсчёт темпа кадров.
+        """Сбросить отсчёт темпа кадров (трек переносится в новую сессию).
 
-        Нужен при переносе трека в новую сессию (смена голосового сервера): пока
-        трек никто не читал, расписание ушло в прошлое, и без сброса recv() выдал
-        бы накопившиеся кадры пачкой без пауз.
+        Новый sender получает новый SSRC и начало отсчёта; пейсер выровняется по часам
+        при следующем кадре.
         """
-        self._samples = 0
-        self._start = None
+        self._realign = True
+
+    def stats(self) -> Dict[str, int]:
+        """Счётчики отправки (пейсер, тишина, недогрузка)."""
+        return {
+            'packets_sent': self.packets_sent,
+            'bytes_sent': self.bytes_sent,
+            'underruns': self.underruns,
+            'late_ticks': self.late_ticks,
+            'bursts': self.bursts,
+            'resyncs': self.resyncs,
+            'silent_skipped': self.silent_skipped,
+        }
 
     def _end(self, pb: _Playback, error: Optional[Exception]) -> None:
         with self._lock:
@@ -323,6 +397,7 @@ class SourceAudioTrack(MediaStreamTrack):
             self._playback = None
             self._paused = False
             pb.stop(cleanup=True)
+        self._notify()
         self._dispatch_after(pb, error)
 
     @staticmethod
@@ -341,36 +416,94 @@ class SourceAudioTrack(MediaStreamTrack):
 
         threading.Thread(target=run, name='lolka-voice-after', daemon=True).start()
 
-    async def recv(self) -> 'av.AudioFrame':
-        # Держим реальный темп 20 мс/кадр (иначе aiortc захлебнётся кадрами).
-        if self._start is None:
-            self._start = time.monotonic()
-        target = self._start + (self._samples / SAMPLE_RATE)
-        delay = target - time.monotonic()
-        if delay > 0:
-            await asyncio.sleep(delay)
+    async def _wait_tick(self, pacer: Any) -> None:
+        late = await pacer.wait()
+        if late > LATE_TICK_SECONDS:
+            self.late_ticks += 1
 
-        data = SILENCE
-        pb = self._playback
-        if pb is not None and not self._paused:
-            try:
-                item = pb.queue.get_nowait()
-            except queue.Empty:
-                item = None
+    async def next_frame(self) -> OpusFrame:
+        """Следующий Opus-кадр к отправке, строго в темпе 20 мс.
+
+        Ждёт без таймеров, пока есть что слать и нет паузы; тишину после
+        ``SILENT_FRAMES_SENT`` кадров подряд не отдаёт, но время для неё идёт.
+        ``MediaStreamError`` – трек завершён.
+        """
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+            self._wake = asyncio.Event()
+            self._wake.set()
+        wake = self._wake
+        assert wake is not None
+        pacer = get_pacer(self._loop)
+        while True:
+            if self.readyState == 'ended':
+                raise MediaStreamError
+            wake.clear()
+            with self._lock:
+                pb = self._playback
+                paused = self._paused
+            if pb is None or paused:
+                # idle и пауза: ни таймеров, ни пакетов
+                self._realign = True
+                await wake.wait()
+                continue
+
+            due = pacer.tick() * SAMPLES_PER_FRAME
+            if self._realign:
+                self._realign = False
+                self._sent = due
+                self._burst = 0
+                self._silent_run = 0
+            if self._sent >= due:
+                self._burst = 0
+                await self._wait_tick(pacer)
+                continue
+            if due - self._sent > RESYNC_FRAMES * SAMPLES_PER_FRAME:
+                self._sent = due - SAMPLES_PER_FRAME
+                self.resyncs += 1
+            if self._burst >= MAX_BURST:
+                self._burst = 0
+                await self._wait_tick(pacer)
+                continue
+
+            item = pb.queue.get_nowait()
+            if item is None:
+                # очередь пуста (читатель не успел): пропуск во времени
+                if pb.delivered:
+                    self.underruns += 1
+                self._sent = due
+                continue
             if isinstance(item, _End):
                 if item.owner is pb:
                     self._end(pb, item.error)
-            elif item is not None:
-                data = item
-                self._played += 1
+                continue
 
-        frame = av.AudioFrame(format='s16', layout='stereo', samples=SAMPLES_PER_FRAME)
-        frame.sample_rate = SAMPLE_RATE
-        frame.pts = self._samples
-        frame.time_base = Fraction(1, SAMPLE_RATE)
-        frame.planes[0].update(data)
-        self._samples += SAMPLES_PER_FRAME
-        return frame
+            pb.delivered += 1
+            self._played_samples += item.samples
+            frame: OpusFrame = item
+            frame.timestamp = self._sent
+            self._sent += frame.samples
+            if frame.silent:
+                self._silent_run += 1
+                if self._silent_run > SILENT_FRAMES_SENT:
+                    self.silent_skipped += 1
+                    continue
+            else:
+                self._silent_run = 0
+            self.packets_sent += 1
+            self.bytes_sent += len(frame.payload)
+            self._burst += 1
+            if self._burst == 2:
+                self.bursts += 1
+            return frame
+
+    async def recv(self) -> 'av.Packet':
+        """Фолбэк для aiortc без перехвата кодирования: готовый Opus как ``av.Packet`` (без audio level)."""
+        frame = await self.next_frame()
+        packet = av.Packet(frame.payload)
+        packet.pts = frame.timestamp
+        packet.time_base = Fraction(1, SAMPLE_RATE)
+        return packet
 
 
 class Signaling:
@@ -494,6 +627,32 @@ class Signaling:
                 await self._session.close()
 
 
+_DEVICE_CACHE_SIZE = 8
+_device_cache: Dict[str, Device] = {}
+
+
+async def _load_device(caps: dict) -> Device:
+    """Загруженный Device для router caps; кэш избавляет от временного RTCPeerConnection на каждый вход."""
+    key = hashlib.sha1(json.dumps(caps, sort_keys=True, default=str).encode()).hexdigest()
+    device = _device_cache.get(key)
+    if device is None:
+        device = Device(handlerFactory=AiortcHandler.createFactory())
+        await device.load(routerRtpCapabilities=RtpCapabilities(**caps))
+        if len(_device_cache) >= _DEVICE_CACHE_SIZE:
+            _device_cache.pop(next(iter(_device_cache)))
+        _device_cache[key] = device
+    return device
+
+
+def _opus_producer_parameters(rtp_parameters: Any) -> dict:
+    """rtpParameters продюсера для сервера: Opus со stereo/DTX/FEC (числами, как в mediasoup-client)."""
+    data = rtp_parameters.model_dump(exclude_none=True)
+    for codec in data.get('codecs', []):
+        if str(codec.get('mimeType', '')).lower() == 'audio/opus':
+            codec.setdefault('parameters', {}).update(OPUS_PRODUCER_PARAMETERS)
+    return data
+
+
 class VoiceConnection:
     """Один сеанс WebRTC-войса: сигналинг, транспорты, producer, consumers.
 
@@ -516,6 +675,7 @@ class VoiceConnection:
         on_closed: Optional[Callable[[str], Any]] = None,
         on_track_ended: Optional[Callable[[str], Any]] = None,
         request_timeout: float = 15.0,
+        receive: bool = False,
     ) -> None:
         self._endpoint = endpoint
         self._token = token
@@ -543,6 +703,44 @@ class VoiceConnection:
         self._started = False
         self._close_notified = False
         self._closed = False
+        # Приём чужого звука включается только по запросу (on_receive_track, запись):
+        # без него нет recv-транспорта, consume и декодирования.
+        self._receive_wanted = receive
+        self._receiving = False
+        self._receive_lock = asyncio.Lock()
+        self._tasks: set = set()
+
+    @property
+    def receiving(self) -> bool:
+        """Включён ли приём чужого звука (создан recv-транспорт)."""
+        return self._receiving
+
+    def stats(self) -> Dict[str, Any]:
+        """Счётчики исходящего потока, ``receiving`` и число consumers."""
+        data: Dict[str, Any] = dict(self.out_track.stats()) if self.out_track is not None else {}
+        data['receiving'] = self._receiving
+        data['consumers'] = len(self.consumers)
+        return data
+
+    def request_receive(self) -> None:
+        """Включить приём чужого звука (идемпотентно); вызывать из потока event loop.
+
+        Приём, однажды включённый, остаётся до конца сессии: на сервере нельзя закрыть consumer.
+        """
+        self._receive_wanted = True
+        if self._started and not self._closed and not self._receiving:
+            task = asyncio.ensure_future(self._enable_receive_task())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _enable_receive_task(self) -> None:
+        try:
+            await self.enable_receive()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if not self._closed:
+                _log.exception('voice: failed to enable receiving')
 
     def _signaling_url(self) -> str:
         ep = self._endpoint or ''
@@ -593,13 +791,10 @@ class VoiceConnection:
 
         caps = await self._request('getRouterRtpCapabilities', {})
         self._check_open()
-        self.device = Device(handlerFactory=AiortcHandler.createFactory())
-        await self.device.load(routerRtpCapabilities=RtpCapabilities(**caps))
+        self.device = await _load_device(caps)
         self._check_open()
 
         await self._create_send_transport()
-        self._check_open()
-        await self._create_recv_transport()
         self._check_open()
 
         if self.out_track is None:
@@ -614,6 +809,21 @@ class VoiceConnection:
         self._check_open()
         _log.debug('voice: producer создан id=%s', self.producer.id)
 
+        sender = getattr(self.producer, 'rtpSender', None) or self._find_sender(self.out_track)
+        if not install_sender_hook(sender, self.out_track):
+            _log.warning('voice: this aiortc has no sender hook, sending Opus via av.Packet without audio level')
+
+        if self._receive_wanted:
+            await self.enable_receive()
+
+    async def enable_receive(self) -> None:
+        """Включить приём: recv-транспорт, getProducers, consume всех аудио-продюсеров. Идемпотентно."""
+        async with self._receive_lock:
+            if self._receiving or self._closed:
+                return
+            await self._create_recv_transport()
+            self._check_open()
+            self._receiving = True
         res = await self._request('getProducers', {})
         self._check_open()
         for p in res.get('producers', []):
@@ -621,14 +831,16 @@ class VoiceConnection:
             self._check_open()
 
     async def _create_send_transport(self) -> None:
-        params = await self._request('createWebRtcTransport', {'direction': 'send'})
+        params = await self._request('createWebRtcTransport', {'direction': 'send', 'bwe': False})
         self._check_open()
+        # iceServers=[]: ICE-lite mediasoup не нужен STUN, иначе aiortc ходит в stun.l.google.com
         self.send_transport = self.device.createSendTransport(
             id=params['id'],
             iceParameters=IceParameters(**params['iceParameters']),
             iceCandidates=[IceCandidate(**c) for c in params['iceCandidates']],
             dtlsParameters=DtlsParameters(**params['dtlsParameters']),
             sctpParameters=None,
+            iceServers=[],
         )
 
         @self.send_transport.on('connect')
@@ -645,20 +857,31 @@ class VoiceConnection:
         @self.send_transport.on('produce')
         async def _on_produce(kind, rtpParameters, appData):
             # ждём подтверждения connectTransport, иначе produce может уйти раньше
+            # sender уже создан: перехватываем кодирование до того, как он начнёт читать трек
+            install_sender_hook(self._find_sender(self.out_track), self.out_track)
             await self._send_connected.wait()
             res = await self._request(
                 'produce',
                 {
                     'transportId': self.send_transport.id,
                     'kind': kind,
-                    'rtpParameters': rtpParameters.model_dump(exclude_none=True),
+                    'rtpParameters': _opus_producer_parameters(rtpParameters),
                     'appData': appData or {},
                 },
             )
             return res['id']
 
+    def _find_sender(self, track: Any) -> Any:
+        try:
+            for sender in self.send_transport._handler.pc.getSenders():
+                if sender.track is track:
+                    return sender
+        except Exception:
+            pass
+        return None
+
     async def _create_recv_transport(self) -> None:
-        params = await self._request('createWebRtcTransport', {'direction': 'recv'})
+        params = await self._request('createWebRtcTransport', {'direction': 'recv', 'bwe': False})
         self._check_open()
         self.recv_transport = self.device.createRecvTransport(
             id=params['id'],
@@ -666,6 +889,7 @@ class VoiceConnection:
             iceCandidates=[IceCandidate(**c) for c in params['iceCandidates']],
             dtlsParameters=DtlsParameters(**params['dtlsParameters']),
             sctpParameters=None,
+            iceServers=[],
         )
 
         @self.recv_transport.on('connect')
@@ -780,6 +1004,8 @@ class VoiceConnection:
     async def _on_notification(self, method: str, data: dict) -> None:
         _log.debug('voice: нотификация %s %s', method, data)
         if method == 'newProducer':
+            if not self._receiving:
+                return
             await self._consume(
                 data.get('producerId'), data.get('userId'), data.get('kind')
             )
@@ -803,6 +1029,8 @@ class VoiceConnection:
 
     async def _cleanup(self) -> None:
         """Освобождает всё, что успело подняться; безопасно вызывать повторно."""
+        for task in list(self._tasks):
+            task.cancel()
         consumers = list(self.consumers.values())
         self.consumers.clear()
         self._consumer_producers.clear()

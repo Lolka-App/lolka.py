@@ -39,7 +39,7 @@ from aiortc.mediastreams import MediaStreamError
 
 import lolka.voice_client as voice_client_module
 from lolka.player import AudioSource, PCMAudio, PCMVolumeTransformer
-from lolka import _voice_impl
+from lolka import _voice_impl, _voice_media
 
 FRAME_BYTES = _voice_impl.FRAME_BYTES
 
@@ -61,49 +61,68 @@ def test_imports_without_nacl_and_davey():
 
 
 async def _pump_until(track, predicate, timeout=3.0):
-    """Reads frames from the track (like aiortc's sender) until ``predicate()``."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        assert asyncio.get_running_loop().time() < deadline, "timed out"
-        await track.recv()
+    """Takes frames from the track (like the aiortc sender) until ``predicate()``."""
+    frames = []
+
+    async def run():
+        while True:
+            frames.append(await track.next_frame())
+
+    task = asyncio.ensure_future(run())
+    try:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            assert asyncio.get_running_loop().time() < deadline, "timed out"
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+    return frames
 
 
-async def _audio_data(track, tries=200):
-    for _ in range(tries):
-        data = bytes((await track.recv()).planes[0])
-        if any(data):
-            return data
-    raise AssertionError("no audio frame arrived")
+async def _first_frame(track, timeout=3.0):
+    return await asyncio.wait_for(track.next_frame(), timeout)
+
+
+def _tone_pcm(frames=1, amplitude=8000, left_only=False):
+    """20 ms stereo s16le chunks of a 440 Hz tone."""
+    import math
+    import struct
+
+    out = bytearray()
+    for n in range(frames * 960):
+        v = int(amplitude * math.sin(2 * math.pi * 440 * n / 48000))
+        out += struct.pack("<hh", v, 0 if left_only else v)
+    return bytes(out)
 
 
 @pytest.mark.asyncio
 async def test_source_track_frames_pause_and_after():
     track = _voice_impl.SourceAudioTrack()
     results = []
-    track.set_source(
-        PCMAudio(io.BytesIO(b"\x01\x00" * (FRAME_BYTES // 2) * 2)), results.append
-    )
-
-    frame = await track.recv()
-    assert isinstance(frame, av.AudioFrame)
-    assert frame.samples == 960
-    assert frame.format.name == "s16"
-    assert frame.layout.name == "stereo"
-    assert frame.sample_rate == 48000
+    track.set_source(PCMAudio(io.BytesIO(_tone_pcm(40))), results.append)
     assert track.is_playing
 
-    first = await _audio_data(track)
-    assert first[:2] == b"\x01\x00"
+    frame = await _first_frame(track)
+    assert isinstance(frame, _voice_impl.OpusFrame)
+    assert frame.samples == 960
+    assert not frame.silent
+    assert track.is_playing
+
     track.pause()
     assert track.is_paused
-    silent = await track.recv()
-    assert not any(bytes(silent.planes[0])[:FRAME_BYTES])
     played = track.played_frames
+    sent = track.packets_sent
+    # paused: the track gives nothing, no matter how long we wait
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(track.next_frame(), 0.2)
+    assert track.packets_sent == sent
+    assert track.played_frames == played
 
     track.resume()
     await _pump_until(track, lambda: results == [None])
     assert track.source is None
-    assert track.played_frames >= played
+    assert track.played_frames > played
+    assert track.packets_sent > sent
 
 
 @pytest.mark.asyncio
@@ -187,13 +206,14 @@ async def test_source_setter_wraps_without_cleaning_up_the_old_source():
     orig = _Tracked()
     vc.play(orig)
     track = vc._conn.out_track
-    await _audio_data(track)
+    await _first_frame(track)
     vc.source = PCMVolumeTransformer(orig)
     assert isinstance(vc.source, PCMVolumeTransformer)
     await asyncio.sleep(0.2)
     assert not orig.cleaned.is_set()
     assert vc.is_playing()
-    assert (await _audio_data(track))[:2] == b"\x01\x00"
+    before = track.played_frames
+    await _pump_until(track, lambda: track.played_frames > before + 2)
     vc.stop()
     await asyncio.sleep(0.2)
     assert orig.cleaned.is_set()
@@ -335,19 +355,6 @@ async def test_voice_state_update_without_channel_tears_down():
     assert conn.closed
 
 
-def _opus_available():
-    try:
-        from lolka import opus
-
-        opus.Decoder()
-    except Exception:
-        return False
-    return True
-
-
-needs_opus = pytest.mark.skipif(not _opus_available(), reason="libopus is not available")
-
-
 class _OpusSource(AudioSource):
     def __init__(self, packets):
         self.packets = list(packets)
@@ -363,36 +370,63 @@ class _OpusSource(AudioSource):
         self.cleaned = True
 
 
-@needs_opus
-@pytest.mark.asyncio
-async def test_opus_source_is_decoded_in_the_reader_and_60ms_packets_are_kept():
-    import struct
+def _opus_packets(frames=10):
+    encoder = _voice_media.PcmOpusEncoder()
+    pcm = _tone_pcm(frames)
+    out = []
+    for i in range(frames):
+        out += [f.payload for f in encoder.encode(pcm[i * FRAME_BYTES : (i + 1) * FRAME_BYTES])]
+    return out
 
+
+def _code3_vbr(frames, config_toc):
+    """Packet of several frames (code 3, VBR) from single-frame payloads."""
+    out = bytearray([config_toc | 3, 0x80 | len(frames)])
+    for frame in frames[:-1]:
+        assert len(frame) < 252
+        out.append(len(frame))
+    for frame in frames:
+        out += frame
+    return bytes(out)
+
+
+@pytest.mark.asyncio
+async def test_opus_source_is_passed_through_without_decoding_and_60ms_packets_are_split(monkeypatch):
     from lolka import opus
 
-    packet = opus.Encoder().encode(struct.pack("<h", 4000) * (2880 * 2), 2880)
-    assert len(opus.Decoder().decode(packet)) == FRAME_BYTES * 3
+    def boom(*args, **kwargs):
+        raise opus.OpusNotLoaded()
+
+    # libopus of the system must not be needed: neither decoder nor encoder of lolka.opus
+    monkeypatch.setattr(opus, "Decoder", boom)
+    monkeypatch.setattr(opus, "Encoder", boom)
+    bodies = [bytes([i + 1]) * 40 for i in range(3)]
+    small = [bytes([0x7C]) + body for body in bodies]  # CELT FB 20 ms, stereo, code 0
+    packet60 = _code3_vbr(bodies, 0x7C)
+    assert _voice_media.opus_packet_info(packet60) == (960, 3)
     track = _voice_impl.SourceAudioTrack()
     done = []
-    source = _OpusSource([packet] * 10)
+    source = _OpusSource([b"OpusHead" + bytes(11), b"OpusTags" + bytes(8)] + [packet60] * 4)
     track.set_source(source, done.append)
-    await _pump_until(track, lambda: done)
-    assert track.played_frames == 30
+    frames = await _pump_until(track, lambda: done)
+    assert [f.payload for f in frames] == small * 4
+    assert track.played_frames == 12
     assert source.cleaned
 
 
 @pytest.mark.asyncio
-async def test_opus_decoder_failure_is_raised_from_play(monkeypatch):
+async def test_play_of_an_opus_source_does_not_need_libopus(monkeypatch):
     from lolka import opus
 
-    def boom():
+    def boom(*args, **kwargs):
         raise opus.OpusNotLoaded()
 
-    monkeypatch.setattr(_voice_impl._opus, "Decoder", boom)
+    monkeypatch.setattr(opus, "Decoder", boom)
     vc = _make_vc()
-    with pytest.raises(opus.OpusNotLoaded):
-        vc.play(_OpusSource([b"x"]))
-    assert not vc.is_playing()
+    done = []
+    vc.play(_OpusSource(_opus_packets(5)), after=done.append)
+    await _pump_until(vc._conn.out_track, lambda: done)
+    assert vc._conn.out_track.packets_sent >= 5
 
 
 @pytest.mark.asyncio
@@ -423,7 +457,7 @@ async def test_replace_source_keeps_the_read_ahead_frames():
 
         def read(self):
             self.n += 1
-            return bytes([self.n]) * FRAME_BYTES
+            return _tone_pcm(1)
 
     class Wrapper(AudioSource):
         def __init__(self, inner):
@@ -435,19 +469,18 @@ async def test_replace_source_keeps_the_read_ahead_frames():
     track = _voice_impl.SourceAudioTrack()
     inner = Counter()
     track.set_source(inner)
-    await asyncio.sleep(0.2)  # the reader fills its read-ahead queue
-    seen = []
+    await asyncio.sleep(0.5)  # the reader fills its read-ahead queue
+    old_queue = track._playback.queue
+    assert len(old_queue) >= _voice_impl.READ_AHEAD_FRAMES - 2
     for _ in range(3):
-        seen.append(bytes(( await track.recv()).planes[0])[0])
+        await _first_frame(track)
     track.replace_source(Wrapper(track.source))
-    for _ in range(40):
-        data = bytes((await track.recv()).planes[0])
-        if any(data):
-            seen.append(data[0])
-        await asyncio.sleep(0.005)
-    assert seen[0] == 1
-    gaps = [b - a for a, b in zip(seen, seen[1:])]
-    assert all(g == 1 for g in gaps[:-1]) or sum(g - 1 for g in gaps) <= 1
+    # the frames read ahead (already Opus) are handed to the new reader, not lost
+    assert track._playback.queue is old_queue
+    assert len(old_queue) >= _voice_impl.READ_AHEAD_FRAMES - 6
+    before = track.played_frames
+    await _pump_until(track, lambda: track.played_frames >= before + 10)
+    assert track.is_playing
     track.stop_source()
 
 

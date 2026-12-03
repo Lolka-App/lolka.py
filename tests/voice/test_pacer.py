@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import math
+import struct
+import time
+
+import pytest
+
+from lolka import _voice_impl
+from lolka import _voice_media as vm
+from lolka.player import PCMAudio
+
+pytestmark = pytest.mark.asyncio
+
+
+def _tone(frames):
+    out = bytearray()
+    for n in range(frames * 960):
+        v = int(8000 * math.sin(2 * math.pi * 440 * n / 48000))
+        out += struct.pack('<hh', v, v)
+    return bytes(out)
+
+
+async def test_three_waiters_get_exactly_one_tick_each_and_do_not_drift():
+    pacer = vm.Pacer(asyncio.get_running_loop())
+    counts = [0, 0, 0]
+
+    async def run(i):
+        for _ in range(100):
+            await pacer.wait()
+            counts[i] += 1
+
+    started = time.monotonic()
+    await asyncio.gather(*(run(i) for i in range(3)))
+    elapsed = time.monotonic() - started
+    assert counts == [100, 100, 100]
+    assert abs(elapsed - 2.0) < 0.04 + 0.02, elapsed
+    assert pacer.idle
+
+
+async def test_late_tick_reports_how_late_it_was():
+    pacer = vm.Pacer(asyncio.get_running_loop())
+    fut = pacer.wait()
+    time.sleep(0.1)  # the event loop is blocked before the tick is delivered
+    assert await fut > 0.05
+
+
+async def test_tick_numbers_follow_the_clock():
+    pacer = vm.Pacer(asyncio.get_running_loop())
+    await pacer.wait()
+    first = pacer.tick()
+    await asyncio.sleep(0.5)
+    assert abs(pacer.tick() - first - 25) <= 1
+    await pacer.wait()
+    assert pacer.idle
+
+
+async def test_one_pacer_per_loop_and_it_does_not_hang_without_waiters():
+    loop = asyncio.get_running_loop()
+    pacer = vm.get_pacer(loop)
+    assert vm.get_pacer() is pacer
+    assert pacer.idle
+    fut = pacer.wait()
+    fut.cancel()
+    await asyncio.sleep(0.05)
+    assert pacer.idle
+
+
+async def test_three_tracks_100_frames_each_in_two_seconds():
+    tracks = [_voice_impl.SourceAudioTrack() for _ in range(3)]
+    pcm = _tone(100)
+    for track in tracks:
+        track.set_source(PCMAudio(io.BytesIO(pcm)))
+    await asyncio.sleep(0.5)  # the readers encode ahead, only the pacing is measured
+    counts = [0, 0, 0]
+
+    async def run(i):
+        while counts[i] < 100:
+            await tracks[i].next_frame()
+            counts[i] += 1
+
+    started = time.monotonic()
+    await asyncio.wait_for(asyncio.gather(*(run(i) for i in range(3))), 5)
+    elapsed = time.monotonic() - started
+    assert counts == [100, 100, 100]
+    assert abs(elapsed - 2.0) < 0.06, elapsed
+    for track in tracks:
+        assert track.stats()['resyncs'] == 0
+        track.stop_source()
+    await asyncio.sleep(0.05)
+    assert vm.get_pacer().idle
+
+
+async def test_blocked_loop_catches_up_by_at_most_3_packets_and_resyncs():
+    track = _voice_impl.SourceAudioTrack()
+    track.set_source(PCMAudio(io.BytesIO(_tone(120))))
+    await asyncio.sleep(0.6)
+    times = []
+
+    async def run():
+        while True:
+            await track.next_frame()
+            times.append(time.monotonic())
+
+    task = asyncio.ensure_future(run())
+    await asyncio.sleep(0.3)
+    time.sleep(0.4)  # a frozen event loop: 20 ticks lost
+    await asyncio.sleep(0.5)
+    task.cancel()
+    stats = track.stats()
+    assert stats['resyncs'] == 1
+    # no more than MAX_BURST packets in one wake-up
+    biggest = run_len = 1
+    for a, b in zip(times, times[1:]):
+        run_len = run_len + 1 if b - a < 0.004 else 1
+        biggest = max(biggest, run_len)
+    assert biggest <= vm.MAX_BURST
+    track.stop_source()
+
+
+async def test_short_lag_is_caught_up_without_resync():
+    track = _voice_impl.SourceAudioTrack()
+    track.set_source(PCMAudio(io.BytesIO(_tone(100))))
+    await asyncio.sleep(0.6)
+    task = asyncio.ensure_future(_drain(track))
+    await asyncio.sleep(0.2)
+    time.sleep(0.08)  # four ticks
+    await asyncio.sleep(0.3)
+    task.cancel()
+    assert track.stats()['resyncs'] == 0
+    assert track.stats()['bursts'] >= 1
+    track.stop_source()
+
+
+async def _drain(track):
+    while True:
+        await track.next_frame()
+
+
+async def test_idle_and_pause_leave_no_timers():
+    track = _voice_impl.SourceAudioTrack()
+    task = asyncio.ensure_future(_drain(track))
+    await asyncio.sleep(0.2)
+    assert vm.get_pacer().idle
+    track.set_source(PCMAudio(io.BytesIO(_tone(200))))
+    await asyncio.sleep(0.2)
+    track.pause()
+    await asyncio.sleep(0.1)
+    sent = track.packets_sent
+    assert vm.get_pacer().idle
+    await asyncio.sleep(0.3)
+    assert track.packets_sent == sent
+    track.resume()
+    await asyncio.sleep(0.2)
+    assert track.packets_sent > sent
+    task.cancel()
+    track.stop_source()
+
+
+async def test_silence_is_sent_for_100ms_and_then_skipped_but_time_goes_on():
+    track = _voice_impl.SourceAudioTrack()
+    # 10 tone frames, 40 frames of digital silence, 10 tone frames
+    pcm = _tone(10) + bytes(vm.FRAME_BYTES * 40) + _tone(10)
+    done = []
+    track.set_source(PCMAudio(io.BytesIO(pcm)), done.append)
+    frames = []
+
+    async def run():
+        while True:
+            frames.append(await track.next_frame())
+
+    task = asyncio.ensure_future(run())
+    deadline = time.monotonic() + 5
+    while not done and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    task.cancel()
+    assert done == [None]
+    silent = [f for f in frames if f.silent]
+    assert len(silent) == vm.SILENT_FRAMES_SENT
+    assert track.stats()['silent_skipped'] == 40 - vm.SILENT_FRAMES_SENT
+    # (+1: the tail of the encoder delay)
+    assert len(frames) in (20 + vm.SILENT_FRAMES_SENT, 21 + vm.SILENT_FRAMES_SENT)
+    # the RTP timestamp keeps the real time: the gap of the skipped silence is in it
+    steps = [b.timestamp - a.timestamp for a, b in zip(frames, frames[1:])]
+    assert steps.count(960) >= len(steps) - 2
+    assert max(steps) == 960 * (40 - vm.SILENT_FRAMES_SENT + 1)
+    assert track.played_frames in (60, 61)
+
+
+async def test_underrun_skips_time_and_is_counted():
+    import threading
+
+    gate = threading.Event()
+
+    class Slow(PCMAudio):
+        def __init__(self):
+            super().__init__(io.BytesIO(b''))
+            self.n = 0
+
+        def read(self):
+            self.n += 1
+            if self.n == 6:
+                gate.wait(5)
+            return _tone(1) if self.n < 12 else b''
+
+    track = _voice_impl.SourceAudioTrack()
+    track.set_source(Slow())
+    task = asyncio.ensure_future(_drain(track))
+    await asyncio.sleep(0.5)  # the read-ahead plays out and the 6th read blocks
+    assert track.stats()['underruns'] >= 1
+    gate.set()
+    await asyncio.sleep(0.5)
+    task.cancel()
+    track.stop_source()
