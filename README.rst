@@ -121,9 +121,9 @@ Participants who were already in the channel when you assigned the callback are 
 
 To keep a bot with many rooms light:
 
-- play through ``FFmpegOpusAudio`` (better, ``FFmpegOpusAudio.from_probe``: Opus and WebM sources are then
+- play through ``FFmpegOpusAudio`` (better, ``FFmpegOpusAudio.from_probe``: Opus sources (also Opus in WebM) are then
   copied with ``-c:a copy`` without any re-encoding); ``FFmpegPCMAudio`` costs more, and ``PCMVolumeTransformer``
-  costs more still because it scales every sample in Python;
+  costs more still because it scales every sample;
 - set the volume in ffmpeg: ``FFmpegOpusAudio(..., options='-af volume=0.5')``;
 - do not assign ``on_receive_track`` and do not record unless you need to;
 - on Linux and macOS run the bot on uvloop (``pip install lolka.py[speed]``): ``uvloop.run(main())``
