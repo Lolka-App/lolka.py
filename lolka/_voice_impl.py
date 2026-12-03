@@ -52,7 +52,7 @@ from pymediasoup import Device, AiortcHandler
 from pymediasoup.rtp_parameters import RtpCapabilities, RtpParameters
 from pymediasoup.models.transport import IceParameters, IceCandidate, DtlsParameters
 
-from lolka._voice_media import (
+from ._voice_media import (
     FRAME_BYTES,
     LATE_TICK_SECONDS,
     LEVEL_SILENCE,
@@ -109,6 +109,12 @@ class _EncoderSlot:
             if self._encoder is None:
                 self._encoder = PcmOpusEncoder(self.options)
             return self._encoder
+
+    def flush(self) -> list:
+        """Достать хвост энкодера в конце источника; энкодер после этого закрыт, следующему источнику нужен новый."""
+        with self._lock:
+            encoder, self._encoder = self._encoder, None
+        return encoder.flush() if encoder is not None else []
 
 
 class _Playback:
@@ -212,7 +218,7 @@ class _Playback:
                         continue
                     if not self.passthrough:
                         # хвост задержки энкодера
-                        if not self._put_frames(self.encoder.get().flush()):
+                        if not self._put_frames(self.encoder.flush()):
                             return
                 except Exception as exc:
                     end = _End(exc, self)

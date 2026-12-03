@@ -552,3 +552,25 @@ async def test_replaced_reader_chain_never_reads_in_parallel_with_a_hung_read(mo
     await asyncio.sleep(0.3)
     assert log[:2] == ["hung-in", "hung-out"]
     track.stop_source()
+
+
+@pytest.mark.asyncio
+async def test_replace_source_after_the_old_one_ended_keeps_encoding_pcm():
+    class Counter(AudioSource):
+        def __init__(self, n):
+            self.n, self.i = n, 0
+
+        def read(self):
+            if self.i >= self.n:
+                return b""
+            self.i += 1
+            return _tone_pcm(1)
+
+    afters = []
+    track = _voice_impl.SourceAudioTrack()
+    track.set_source(Counter(3), afters.append)
+    await asyncio.sleep(0.3)  # the first reader has ended and flushed the shared encoder
+    track.replace_source(Counter(5))
+    await _pump_until(track, lambda: afters)
+    assert afters == [None]
+    assert 8 <= track.played_frames <= 10  # every frame of both sources (+ the encoder tails)
