@@ -90,6 +90,8 @@ What goes on the wire:
 - PCM sources (``FFmpegPCMAudio``) are encoded to Opus exactly once, with the parameters of ``vc.play()``
   (``application``, ``bitrate``, ``fec``, ``expected_packet_loss``, ``bandwidth``; ``signal_type`` is ignored).
 - The stream is stereo, and the speaking indicator of the bot works.
+- Encoder errors (and read errors of the source) are not raised from ``vc.play()``: they arrive in ``after(error)``.
+- When the bot stops speaking (pause, stop, end of the source) it first sends 100 ms of silence frames, then nothing.
 - When nothing is playing, on pause and in digital silence the bot sends no packets at all.
 - Receiving is off until you ask for it: assigning ``vc.on_receive_track`` turns it on (it stays on until
   the end of the session). Without it the client does not even create a receiving transport.

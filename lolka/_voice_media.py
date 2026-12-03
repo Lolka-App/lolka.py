@@ -58,6 +58,8 @@ FRAME_DURATION = 0.02
 # Уровни (dBov) для Opus-кадров без декодирования, см. opus_level().
 LEVEL_SILENCE = -127
 LEVEL_VOICE = -30
+# Тихий кадр хвоста: цифровая тишина libopus.
+SILENT_PACKET = b'\xf8\xff\xfe'
 # Сколько тихих кадров подряд уходит в эфир перед тем, как бот замолкает.
 SILENT_FRAMES_SENT = 5
 # Пейсер: не больше стольких пакетов за одно пробуждение, при отставании больше
@@ -320,6 +322,9 @@ class PcmOpusEncoder:
         # опции, которых нет в сборке libopus, ffmpeg молча пропускает
         ctx.options = self.options.codec_options()
         ctx.open()
+        unused = dict(ctx.options or {})
+        if unused:
+            _log.debug('voice: libopus of this build did not take the options %s', unused)
         self._ctx = ctx
         self._pts = 0
         self._levels: Deque[int] = deque()
@@ -424,6 +429,8 @@ class Pacer:
         self._waiters: List[asyncio.Future] = []
         self._handle: Optional[asyncio.TimerHandle] = None
         self._next = 0
+        #: номер последнего сработавшего тика (расписание, а не момент пробуждения)
+        self.fired = 0
 
     def tick(self) -> int:
         """Номер текущего тика (с допуском 20 мкс на раннее срабатывание таймера)."""
@@ -444,6 +451,7 @@ class Pacer:
 
     def _fire(self) -> None:
         self._handle = None
+        self.fired = self._next
         late = max(0.0, self.loop.time() - (self.t0 + self._next * FRAME_DURATION))
         waiters, self._waiters = self._waiters, []
         for fut in waiters:

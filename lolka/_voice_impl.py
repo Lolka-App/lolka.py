@@ -55,11 +55,13 @@ from pymediasoup.models.transport import IceParameters, IceCandidate, DtlsParame
 from lolka._voice_media import (
     FRAME_BYTES,
     LATE_TICK_SECONDS,
+    LEVEL_SILENCE,
     MAX_BURST,
     RESYNC_FRAMES,
     SAMPLE_RATE,
     SAMPLES_PER_FRAME,
     SILENT_FRAMES_SENT,
+    SILENT_PACKET,
     EncoderOptions,
     FrameQueue,
     OpusFrame,
@@ -261,8 +263,11 @@ class SourceAudioTrack(MediaStreamTrack):
         # due – сколько «положено» по часам пейсера
         self._sent = 0
         self._realign = True
-        self._burst = 0
+        self._burst_samples = 0
+        self._burst_counted = False
         self._silent_run = 0
+        # сколько тихих кадров ещё надо отправить после нетихого, когда источник замолчал
+        self._tail_left = 0
         self.packets_sent = 0
         self.bytes_sent = 0
         self.underruns = 0
@@ -442,7 +447,13 @@ class SourceAudioTrack(MediaStreamTrack):
             with self._lock:
                 pb = self._playback
                 paused = self._paused
-            if pb is None or paused:
+            active = pb is not None and not paused
+            if active:
+                tail = False
+            elif self._tail_left > 0:
+                # источник замолчал: хвост из тихих кадров, как у Discord, потом тишина в эфире
+                tail = True
+            else:
                 # idle и пауза: ни таймеров, ни пакетов
                 self._realign = True
                 await wake.wait()
@@ -451,49 +462,60 @@ class SourceAudioTrack(MediaStreamTrack):
             due = pacer.tick() * SAMPLES_PER_FRAME
             if self._realign:
                 self._realign = False
-                self._sent = due
-                self._burst = 0
+                self._sent = max(self._sent, due)
+                self._burst_samples = 0
+                self._burst_counted = False
                 self._silent_run = 0
+                self._tail_left = 0
             if self._sent >= due:
-                self._burst = 0
+                self._burst_samples = 0
+                self._burst_counted = False
                 await self._wait_tick(pacer)
                 continue
             if due - self._sent > RESYNC_FRAMES * SAMPLES_PER_FRAME:
                 self._sent = due - SAMPLES_PER_FRAME
                 self.resyncs += 1
-            if self._burst >= MAX_BURST:
-                self._burst = 0
+            if self._burst_samples >= MAX_BURST * SAMPLES_PER_FRAME:
+                self._burst_samples = 0
+                self._burst_counted = False
                 await self._wait_tick(pacer)
                 continue
 
-            item = pb.queue.get_nowait()
-            if item is None:
-                # очередь пуста (читатель не успел): пропуск во времени
-                if pb.delivered:
-                    self.underruns += 1
-                self._sent = due
-                continue
-            if isinstance(item, _End):
-                if item.owner is pb:
-                    self._end(pb, item.error)
-                continue
-
-            pb.delivered += 1
-            self._played_samples += item.samples
-            frame: OpusFrame = item
+            if tail:
+                frame = OpusFrame(SILENT_PACKET, SAMPLES_PER_FRAME, LEVEL_SILENCE, True)
+                self._tail_left -= 1
+            else:
+                assert pb is not None
+                item = pb.queue.get_nowait()
+                if item is None:
+                    # очередь пуста (читатель не успел): пропуск во времени
+                    if pb.delivered:
+                        self.underruns += 1
+                    self._sent = max(self._sent, due)
+                    continue
+                if isinstance(item, _End):
+                    if item.owner is pb:
+                        self._end(pb, item.error)
+                    continue
+                pb.delivered += 1
+                self._played_samples += item.samples
+                frame = item
             frame.timestamp = self._sent
             self._sent += frame.samples
             if frame.silent:
                 self._silent_run += 1
+                self._tail_left = max(0, SILENT_FRAMES_SENT - self._silent_run)
                 if self._silent_run > SILENT_FRAMES_SENT:
                     self.silent_skipped += 1
                     continue
             else:
                 self._silent_run = 0
+                self._tail_left = SILENT_FRAMES_SENT
             self.packets_sent += 1
             self.bytes_sent += len(frame.payload)
-            self._burst += 1
-            if self._burst == 2:
+            self._burst_samples += frame.samples
+            if self._burst_samples > SAMPLES_PER_FRAME and not self._burst_counted:
+                self._burst_counted = True
                 self.bursts += 1
             return frame
 
@@ -627,6 +649,7 @@ class Signaling:
                 await self._session.close()
 
 
+_hook_warned = False
 _DEVICE_CACHE_SIZE = 8
 _device_cache: Dict[str, Device] = {}
 
@@ -811,7 +834,10 @@ class VoiceConnection:
 
         sender = getattr(self.producer, 'rtpSender', None) or self._find_sender(self.out_track)
         if not install_sender_hook(sender, self.out_track):
-            _log.warning('voice: this aiortc has no sender hook, sending Opus via av.Packet without audio level')
+            global _hook_warned
+            if not _hook_warned:
+                _hook_warned = True
+                _log.warning('voice: this aiortc has no sender hook, sending Opus via av.Packet without audio level')
 
         if self._receive_wanted:
             await self.enable_receive()

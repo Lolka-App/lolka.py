@@ -190,6 +190,9 @@ async def pair(sfu):
     listener._on_receive_track = listener.capture
     await bot.start()
     await listener.start()
+    # start() does not wait for ICE/DTLS: the first packets would go to a transport that is not up yet
+    await _until(lambda: bot.send_transport.connectionState == 'connected', 15)
+    await _until(lambda: listener.recv_transport.connectionState == 'connected', 15)
     yield bot, listener
     await bot.close()
     await listener.close()

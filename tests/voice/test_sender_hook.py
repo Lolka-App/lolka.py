@@ -120,7 +120,11 @@ async def test_no_packets_when_idle_paused_and_after_resume_the_timestamp_jumps(
     track.set_source(OpusSource(_opus_packets(200)))
     await loopback.wait_packets(10)
     track.pause()
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.4)  # the tail of silent frames goes out first
+    tail = loopback.packets[-5:]
+    assert [p.payload for p in tail] == [b'\xf8\xff\xfe'] * 5
+    assert [p.extensions.audio_level[1] for p in tail] == [127] * 5
+    assert loopback.packets[-6].payload != b'\xf8\xff\xfe'
     count = len(loopback.packets)
     last = loopback.packets[-1]
     await asyncio.sleep(0.6)

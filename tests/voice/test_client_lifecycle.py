@@ -425,3 +425,31 @@ async def test_stats_returns_the_connection_counters_or_nothing():
     assert vc.stats()["receiving"] is False
     vc._conn = None
     assert vc.stats() == {}
+
+
+async def test_replaced_callback_gets_the_known_tracks_and_nothing_twice():
+    from .test_webrtc import _QueueTrack
+
+    vc, _ = make_vc()
+    first, second = [], []
+    vc.on_receive_track = lambda track, uid, pid: first.append(pid)
+    vc._handle_track(_QueueTrack(), 9, "p1")
+    assert first == ["p1"]
+    vc.on_receive_track = lambda track, uid, pid: second.append(pid)
+    assert second == ["p1"]
+    vc.on_receive_track = vc.on_receive_track  # the same callback again: no replay
+    assert second == ["p1"]
+
+
+async def test_assignment_from_another_thread_does_not_deliver_twice():
+    from .test_webrtc import _QueueTrack
+
+    vc, _ = make_vc()
+    vc._handle_track(_QueueTrack(), 9, "p1")
+    got = []
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, lambda: setattr(vc, "on_receive_track", lambda t, u, p: got.append(p)))
+    vc._handle_track(_QueueTrack(), 10, "p2")
+    await wait_for(lambda: "p1" in got)
+    await asyncio.sleep(0.1)
+    assert sorted(got) == ["p1", "p2"]

@@ -113,6 +113,13 @@ async def test_source_track_frames_pause_and_after():
     played = track.played_frames
     sent = track.packets_sent
     # paused: the track gives nothing, no matter how long we wait
+    await asyncio.sleep(0.2)
+    while True:  # the tail of 100 ms of silent frames, then nothing
+        try:
+            await asyncio.wait_for(track.next_frame(), 0.3)
+        except asyncio.TimeoutError:
+            break
+    sent = track.packets_sent
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(track.next_frame(), 0.2)
     assert track.packets_sent == sent
@@ -409,7 +416,8 @@ async def test_opus_source_is_passed_through_without_decoding_and_60ms_packets_a
     source = _OpusSource([b"OpusHead" + bytes(11), b"OpusTags" + bytes(8)] + [packet60] * 4)
     track.set_source(source, done.append)
     frames = await _pump_until(track, lambda: done)
-    assert [f.payload for f in frames] == small * 4
+    # (after the end of the source goes the tail of silent frames)
+    assert [f.payload for f in frames if not f.silent] == small * 4
     assert track.played_frames == 12
     assert source.cleaned
 

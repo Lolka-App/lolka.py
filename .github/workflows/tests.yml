@@ -16,8 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ['3.10', '3.12', '3.14']
-        aiortc: ['>=1.14,<2']
+        python: ['3.12', '3.14']
+        aiortc: ['']
         include:
           - os: ubuntu-latest
             python: '3.10'
@@ -31,6 +31,9 @@ jobs:
           - os: macos-latest
             python: '3.10'
             aiortc: '>=1.15,<1.16'
+          - os: ubuntu-latest
+            python: '3.12'
+            aiortc: '>=1.16,<1.17'
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +50,9 @@ jobs:
           fi
 
       - run: python -m pip install --upgrade pip
-      # aiortc before 1.16 does not complete the DTLS handshake with pyOpenSSL 26
-      - run: python -m pip install -e . "aiortc${{ matrix.aiortc }}" "pyOpenSSL<26" pytest pytest-asyncio
+      - run: python -m pip install -e . pytest pytest-asyncio
+      - name: aiortc of the matrix
+        if: matrix.aiortc != ''
+        # aiortc before 1.17.2 does not complete the DTLS handshake with pyOpenSSL 26
+        run: python -m pip install "aiortc${{ matrix.aiortc }}" "pyOpenSSL<26"
       - run: python -m pytest tests/voice -v

@@ -273,6 +273,8 @@ class VoiceClient(VoiceProtocol):
 
         # producer_id -> (track, user_id, relay, drain task)
         self._remote_tracks: dict[str, tuple[Any, Any, Any, asyncio.Task]] = {}
+        # producer_id -> the callback the track was handed to (no double delivery, A -> B replays)
+        self._delivered_to: dict[str, Any] = {}
 
     @property
     def on_receive_track(self) -> Optional[Callable[[Any, Any, Any], Any]]:
@@ -284,11 +286,10 @@ class VoiceClient(VoiceProtocol):
 
     @on_receive_track.setter
     def on_receive_track(self, callback: Optional[Callable[[Any, Any, Any], Any]]) -> None:
-        had_callback = self._on_receive_track is not None
         self._on_receive_track = callback
         if callback is None:
             return
-        self._call_in_loop(self._want_receive, not had_callback)
+        self._call_in_loop(self._want_receive)
 
     def _call_in_loop(self, func: Callable[..., Any], *args: Any) -> None:
         try:
@@ -303,13 +304,14 @@ class VoiceClient(VoiceProtocol):
     def _receive_wanted(self) -> bool:
         return self._on_receive_track is not None
 
-    def _want_receive(self, deliver_existing: bool = False) -> None:
-        """Turn receiving on in the live session (runs in the event loop)."""
+    def _want_receive(self) -> None:
+        """Turn receiving on in the live session and hand the known tracks to the callback (runs in the event loop)."""
         cb = self._on_receive_track
-        if deliver_existing and cb is not None:
-            # tracks consumed while there was no callback (receiving was already on for another reason)
+        if cb is not None:
+            # tracks consumed while there was no callback, or while another one was assigned
             for producer_id, (track, uid, relay, _drain) in list(self._remote_tracks.items()):
-                self._call_receive_callback(cb, relay.subscribe(track, buffered=False), uid, producer_id)
+                if self._delivered_to.get(producer_id) is not cb:
+                    self._deliver(cb, relay.subscribe(track, buffered=False), uid, producer_id)
         conn = self._conn
         if conn is not None:
             conn.request_receive()
@@ -568,6 +570,7 @@ class VoiceClient(VoiceProtocol):
         relay = self._ms.MediaRelay()
         uid = _to_int(user_id)
         old = self._remote_tracks.pop(producer_id, None)
+        self._delivered_to.pop(producer_id, None)
         if old is not None:
             old[3].cancel()
         # Always read the track: aiortc queues every decoded frame of a received
@@ -582,9 +585,10 @@ class VoiceClient(VoiceProtocol):
 
         cb = self._on_receive_track
         if cb is not None:
-            self._call_receive_callback(cb, relay.subscribe(track, buffered=False), user_id, producer_id)
+            self._deliver(cb, relay.subscribe(track, buffered=False), user_id, producer_id)
 
-    def _call_receive_callback(self, cb: Callable[..., Any], track: Any, user_id: Any, producer_id: Any) -> None:
+    def _deliver(self, cb: Callable[..., Any], track: Any, user_id: Any, producer_id: Any) -> None:
+        self._delivered_to[producer_id] = cb
         result = cb(track, user_id, producer_id)
         if inspect.isawaitable(result):
             self._spawn(result, name=f'voice-on-receive-track: {producer_id}')
@@ -602,6 +606,7 @@ class VoiceClient(VoiceProtocol):
 
     def _forget_producer(self, producer_id: str) -> None:
         """The participant's track is gone: stop everything attached to it."""
+        self._delivered_to.pop(producer_id, None)
         entry = self._remote_tracks.pop(producer_id, None)
         if entry is not None:
             entry[3].cancel()
@@ -610,6 +615,7 @@ class VoiceClient(VoiceProtocol):
         for entry in self._remote_tracks.values():
             entry[3].cancel()
         self._remote_tracks.clear()
+        self._delivered_to.clear()
 
     def wait_until_connected(self, timeout: Optional[float] = 30.0) -> bool:
         return self._connected

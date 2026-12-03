@@ -1,5 +1,8 @@
 aiohttp>=3.7.4,<4
 audioop-lts; python_version>='3.13'
-aiortc>=1.14,<2
+aiortc>=1.14,<1.16; python_version<'3.11'
+aiortc>=1.17.2,<2; python_version>='3.11'
+# aiortc before 1.17.2 does not complete the DTLS handshake with pyOpenSSL 26 (connect() succeeds, no RTP)
+pyOpenSSL>=25,<26; python_version<'3.11'
 pymediasoup>=1.5,<2
 av>=14,<20
