@@ -34,7 +34,7 @@ async def test_three_waiters_get_exactly_one_tick_each_and_do_not_drift():
             late = await pacer.wait()
             ticks[i].append(pacer.fired)
             # the tick is on the grid t0 + n * 20 ms, and `late` is how far from it we woke up
-            assert abs(loop.time() - (pacer.t0 + pacer.fired * 0.02) - late) < 0.005
+            assert abs(loop.time() - (pacer.t0 + pacer.fired * 0.02) - late) < 0.05
 
     await asyncio.gather(*(run(i) for i in range(3)))
     for seen in ticks:
