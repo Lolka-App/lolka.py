@@ -6,8 +6,9 @@ import lolka.player as player_module
 
 
 def _spawn():
-    audio = player_module.FFmpegAudio.__new__(player_module.FFmpegAudio)
-    process = audio._spawn_process([sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL)
+    process = player_module.FFmpegAudio._spawn_process(
+        None, [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL
+    )
     process.wait()
     return process
 

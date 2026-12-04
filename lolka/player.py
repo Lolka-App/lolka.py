@@ -233,7 +233,9 @@ class FFmpegAudio(AudioSource):
         _log.debug('Spawning ffmpeg process with command: %s', args)
         process = None
         try:
-            process = subprocess.Popen(args, creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, **subprocess_kwargs)
+            process = subprocess.Popen(
+                args, creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, **subprocess_kwargs
+            )
         except FileNotFoundError:
             executable = args.partition(' ')[0] if isinstance(args, str) else args[0]
             raise ClientException(executable + ' was not found.') from None
