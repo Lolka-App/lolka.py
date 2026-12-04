@@ -129,6 +129,9 @@ To keep a bot with many rooms light:
 - on Linux and macOS run the bot on uvloop (``pip install lolka.py[speed]``): ``uvloop.run(main())``
   where ``main`` does ``async with bot: await bot.start(TOKEN)``;
 - Python 3.12 or newer is noticeably faster;
+- ffmpeg is started with a lowered priority so it does not get in the way of sending; plan for roughly one CPU core
+  per 50 voice channels when you re-encode (even more under a hard CPU limit such as a container or Kubernetes limit);
+  ready Opus (``FFmpegOpusAudio`` with copy) hardly loads the CPU;
 - there is no sharding for bots: a second process with the same token receives the same events as the first one and does not split the load – plan for the whole bot to run in one process.
 
 ``after`` callbacks of ``vc.play()`` run in a helper thread, after ``source.cleanup()``, so they may

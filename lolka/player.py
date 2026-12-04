@@ -24,6 +24,7 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import os
 import threading
 import subprocess
 import warnings
@@ -138,6 +139,17 @@ class PCMAudio(AudioSource):
         return ret
 
 
+# ffmpeg runs below the bot's priority: with few cores it must not take time from packet sending
+FFMPEG_NICE = 10
+
+
+def _lower_priority(process: subprocess.Popen) -> None:
+    try:
+        os.setpriority(os.PRIO_PROCESS, process.pid, FFMPEG_NICE)
+    except (OSError, AttributeError):
+        _log.debug('ffmpeg priority not lowered')
+
+
 class FFmpegAudio(AudioSource):
     """Represents an FFmpeg (or AVConv) based AudioSource.
 
@@ -212,6 +224,7 @@ class FFmpegAudio(AudioSource):
         except subprocess.SubprocessError as exc:
             raise ClientException(f'Popen failed: {exc.__class__.__name__}: {exc}') from exc
         else:
+            _lower_priority(process)
             return process
 
     def _check_process_returncode(self) -> None:
