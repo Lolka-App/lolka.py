@@ -19,7 +19,15 @@ jobs:
           python-version: '3.12'
 
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: python -m pip install -e . pytest pytest-asyncio
+      - run: python -m pip install -e ".[voice]" pytest pytest-asyncio
+      - name: the native core is vendored for every platform
+        run: |
+          python - <<'PY'
+          import json
+          platforms = set(json.load(open('lolka/_lolka_voice/MANIFEST.json'))['platforms'])
+          expected = {'linux-x86_64', 'linux-aarch64', 'linux-x86_64-musl', 'linux-aarch64-musl', 'macos-arm64', 'macos-x86_64', 'windows-x86_64'}
+          assert platforms == expected, f'missing: {sorted(expected - platforms)}'
+          PY
       - run: python -m pytest tests/voice -v
 
   build:

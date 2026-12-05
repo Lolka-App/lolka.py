@@ -78,9 +78,9 @@ The lolka CDN does not resize or convert images (webp only), so ``with_size``, `
 Voice
 -----
 
-Voice works over WebRTC (lolka's voice stack), not Discord's UDP transport.
-The required dependencies ship with the base install — nothing extra to add, and the system libopus
-is not needed.
+Voice works over WebRTC (lolka's voice stack), not Discord's UDP transport. The media core is a native
+library that ships inside the package (see "Platforms" below): ``pip install lolka.py`` is all you need, the system
+libopus is not needed, and aiortc is not used. The voice servers must be reachable over UDP.
 
 What goes on the wire:
 
@@ -88,7 +88,7 @@ What goes on the wire:
   are split into single frames. Single frames of other lengths (10 ms, 40/60 ms SILK) are sent as is too, but the
   speaking indicator may not light up for them.
 - PCM sources (``FFmpegPCMAudio``) are encoded to Opus exactly once, with the parameters of ``vc.play()``
-  (``application``, ``bitrate``, ``fec``, ``expected_packet_loss``, ``bandwidth``; ``signal_type`` is ignored).
+  (``application``, ``bitrate``, ``fec``, ``expected_packet_loss``, ``bandwidth``, ``signal_type``).
 - The stream is stereo, and the speaking indicator of the bot works.
 - Encoder errors (and read errors of the source) are not raised from ``vc.play()``: they arrive in ``after(error)``.
 - When the bot stops speaking (pause, stop, end of the source) it first sends 100 ms of silence frames, then nothing.
@@ -96,7 +96,8 @@ What goes on the wire:
 - Receiving is off until you ask for it: assigning ``vc.on_receive_track`` turns it on (it stays on until
   the end of the session). Without it the client does not even create a receiving transport.
 - ``vc.stats()`` returns the counters of the outgoing stream (``packets_sent``, ``bytes_sent``, ``underruns``,
-  ``late_ticks``, ``bursts``, ``resyncs``, ``silent_skipped``) plus ``receiving`` and ``consumers``.
+  ``late_ticks``, ``bursts``, ``resyncs``, ``silent_skipped``, ``drops``, ``queued_frames``) plus ``receiving``,
+  ``consumers`` and ``transport_state``.
 
 The API stays discord.py-compatible — ``await channel.connect()`` returns a
 ``VoiceClient`` that speaks lolka's WebRTC voice under the hood:
@@ -107,17 +108,25 @@ The API stays discord.py-compatible — ``await channel.connect()`` returns a
     vc.play(lolka.FFmpegPCMAudio('song.mp3'))
 
     # receive/record other participants' audio (optional; this is what turns receiving on):
-    def on_track(track, user_id, producer_id):
-        ...  # track is an aiortc MediaStreamTrack
+    async def on_track(track, user_id, producer_id):
+        try:
+            while True:
+                frame = await track.recv()      # av.AudioFrame: s16, stereo, 48 kHz, 960 samples
+        except lolka.MediaStreamError:
+            pass                                # the participant left
     vc.on_receive_track = on_track
 
     ...
     await vc.disconnect()
 
-The track passed to ``on_receive_track`` only delivers frames from the moment it was handed over and
-keeps just the latest one, so read it (``await track.recv()`` in a loop until ``MediaStreamError``)
-or call ``track.stop()`` if you do not need it. Only audio producers are consumed (video is ignored).
-Participants who were already in the channel when you assigned the callback are handed to it right away.
+The track passed to ``on_receive_track`` is a ``RemoteAudioTrack`` (it has the methods of an aiortc
+``MediaStreamTrack``: ``kind``, ``id``, ``readyState``, ``recv()``, ``stop()``, ``on('ended', callback)``). It only delivers
+frames from the moment it was handed over and keeps up to half a second of them, so read it (``await track.recv()`` in
+a loop until ``lolka.MediaStreamError``) or call ``track.stop()`` if you do not need it; a track nobody reads does not
+use memory or CPU beyond that. Every call of the callback gets its own track, so several readers do not take frames
+from each other. Only audio producers are consumed (video is ignored). Participants who were already in the channel
+when you assigned the callback are handed to it right away. ``track.recv()`` needs PyAV (``pip install "lolka.py[voice]"``);
+assigning ``on_receive_track`` without it raises ``RuntimeError`` with that hint.
 
 To keep a bot with many rooms light:
 
@@ -182,11 +191,37 @@ An ``AudioBroadcast`` reads and encodes the audio once and plays it in every cha
   counters of the broadcast and ``vc.stats()`` shows ``broadcast`` and ``broadcast_skipped``.
 - If ffmpeg dies, ``after(error)`` arrives once with the error, all channels go quiet but stay subscribed, and the next ``radio.play()``
   sounds in all of them.
-- A broadcast works inside one process, and all its channels must belong to the same event loop. If the bot runs in several
+- A broadcast works inside one process; its channels may belong to different event loops. If the bot runs in several
   processes, make a broadcast in each of them: the audio is then read once per process, not once per channel.
 
-What's new in 0.7.0
--------------------
+Platforms
+~~~~~~~~~
+
+The native core is part of the wheel (``py3-none-any``, no compiler needed): Linux x86_64 and aarch64 (glibc and musl),
+macOS arm64 and x86_64, Windows x64; Python 3.10 and newer (free-threaded builds are not supported). On any other platform
+``import lolka`` still works, but voice raises ``RuntimeError`` that lists the available platforms. Fork after the first voice
+client is not supported (as for any multithreaded library): start worker processes before it. A bot that exits ``main``
+without disconnecting still finishes in about three seconds.
+
+What changed in 0.7.0
+---------------------
+
+- **aiortc and pymediasoup are not needed any more.** Voice runs on a native core (libdatachannel, libopus and OpenSSL are
+  inside the package), so installing ``lolka.py`` no longer pulls aiortc, pymediasoup, pyOpenSSL or PyAV. PyAV is optional:
+  only ``RemoteAudioTrack.recv()`` returns ``av.AudioFrame`` (``pip install "lolka.py[voice]"``).
+- **Only UDP.** The voice servers must be reachable over UDP; there are no TCP candidates.
+- **``on_receive_track`` gives a ``RemoteAudioTrack``**, not an aiortc ``MediaStreamTrack``. The methods are the same
+  (``kind``, ``id``, ``readyState``, ``await recv()``, ``stop()``, ``on('ended', ...)``); ``recv()`` raises
+  ``lolka.MediaStreamError`` (it replaces ``aiortc.mediastreams.MediaStreamError``) when the track is over. You do not
+  have to read a track to keep memory flat any more.
+- **``signal_type`` of ``vc.play()`` is applied** (``'auto'``, ``'voice'``, ``'music'``).
+- **``vc.stats()`` has ``drops``, ``queued_frames`` and ``transport_state``**; the other keys are unchanged.
+- **A broadcast may serve channels of several event loops.**
+- The internal modules ``lolka._voice_impl``, ``_voice_media`` and ``_voice_broadcast`` are gone (replaced by
+  ``lolka._lolka_voice``); they were never public.
+
+Also in 0.7.0
+~~~~~~~~~~~~~
 
 - Opus sources are sent without decoding and re-encoding; PCM sources are encoded once with the parameters
   of ``vc.play()`` (they were ignored before). The system libopus is no longer needed and ``OpusNotLoaded``

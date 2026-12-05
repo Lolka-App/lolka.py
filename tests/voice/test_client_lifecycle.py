@@ -27,120 +27,27 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
-import time
-from types import SimpleNamespace
 
 import pytest
 
 import lolka.voice_client as voice_client_module
 import lolka
 from lolka.player import PCMAudio
-from lolka import _voice_impl
+
+from .fakes import FRAME_BYTES, FakeSession, make_vc, remote, vserveru, vsu, wait_for
 
 pytestmark = pytest.mark.asyncio
-
-FRAME_BYTES = _voice_impl.FRAME_BYTES
-
-
-class FakeConn:
-    instances = []
-
-    def __init__(self, endpoint, token, **kwargs):
-        self._endpoint = endpoint
-        self._token = token
-        self.kwargs = kwargs
-        self.out_track = kwargs.get("out_track") or _voice_impl.SourceAudioTrack()
-        self.started = False
-        self.closed = False
-        self.receive_requests = 0
-        # participants that are already in the channel: handed over when receiving is turned on
-        self.participants = []
-        FakeConn.instances.append(self)
-
-    def request_receive(self):
-        self.receive_requests += 1
-        for track, uid, pid in self.participants:
-            self.kwargs["on_receive_track"](track, uid, pid)
-
-    def stats(self):
-        return {"packets_sent": 0, "receiving": self.receive_requests > 0, "consumers": 0}
-
-    async def start(self):
-        self.started = True
-
-    async def close(self):
-        self.closed = True
-        if self.out_track is not None:
-            self.out_track.stop_source()
-            self.out_track.end()
-
-    def kick(self, reason="kicked"):
-        self.kwargs["on_closed"](reason)
-
-
-class FakeGuild:
-    def __init__(self):
-        self.states = []
-        self.channels = {}
-
-    def get_channel(self, channel_id):
-        return self.channels.get(channel_id)
-
-    async def change_voice_state(self, *, channel=None, **kwargs):
-        self.states.append(channel)
-
-
-def make_vc():
-    FakeConn.instances.clear()
-    loop = asyncio.get_running_loop()
-    client = SimpleNamespace(
-        _connection=SimpleNamespace(loop=loop, user=None), loop=loop
-    )
-    guild = FakeGuild()
-    channel = SimpleNamespace(id=1, guild=guild)
-    guild.channels[1] = channel
-    guild.channels[2] = SimpleNamespace(id=2, guild=guild)
-    vc = voice_client_module.VoiceClient(client, channel=channel)
-    vc._ms = SimpleNamespace(
-        VoiceConnection=FakeConn,
-        MediaRelay=_voice_impl.MediaRelay,
-        drain_track=_voice_impl.drain_track,
-    )
-    conn = vc._make_conn("ep1", "t1")
-    conn.started = True
-    vc._conn = conn
-    vc._endpoint, vc._token = "ep1", "t1"
-    vc._connected = True
-    vc._state_ready.set()
-    vc.cleanup = lambda: None
-    return vc, guild
-
-
-def vsu(channel_id):
-    # discord.py passes the raw gateway payload: channel_id is a snowflake string
-    return {"session_id": "s", "channel_id": None if channel_id is None else str(channel_id)}
-
-
-def vserveru(token, endpoint):
-    return {"token": token, "endpoint": endpoint, "guild_id": "1"}
-
-
-async def wait_for(predicate, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out"
-        await asyncio.sleep(0.01)
 
 
 async def test_move_to_channel_on_the_same_server_rebuilds_the_session():
     vc, _ = make_vc()
     old = vc._conn
-    old_track = old.out_track
+    player = vc._player
     await vc.on_voice_state_update(vsu(2))
     await vc.on_voice_server_update(vserveru("t-room2", "ep1"))
     await wait_for(lambda: vc._conn is not old and vc._conn.started)
     assert old.closed
-    assert vc._conn.out_track is old_track
+    assert vc._player is player and vc._conn.player is player
     assert vc.is_connected()
     assert vc.channel.id == 2
     assert not vc._room_changed
@@ -170,7 +77,7 @@ async def test_kicked_before_the_move_events_still_migrates():
     await wait_for(lambda: vc._conn is not old and vc._conn.started)
     await asyncio.sleep(0.1)
     assert vc.is_connected()
-    assert vc._conn.out_track.readyState == "live"
+    assert not vc._conn.closed
 
 
 async def test_kicked_without_a_move_tears_the_client_down():
@@ -204,10 +111,11 @@ async def test_move_during_the_first_connect_migrates_after_start(monkeypatch):
 
     async def start_with_move(self):
         self.started = True
+        self.attach()
         await vc.on_voice_state_update(vsu(2))
         await vc.on_voice_server_update(vserveru("t-room2", "ep1"))
 
-    monkeypatch.setattr(FakeConn, "start", start_with_move)
+    monkeypatch.setattr(FakeSession, "start", start_with_move)
     await vc.on_voice_state_update(vsu(1))
     await vc.on_voice_server_update(vserveru("t1", "ep1"))
     await vc.connect(reconnect=True, timeout=1.0)
@@ -254,18 +162,23 @@ async def test_disconnect_does_not_wait_forever_for_the_null_voice_state():
     assert not vc.is_connected()
 
 
-async def test_ended_remote_track_is_forgotten_with_its_tasks():
-    from .test_webrtc import _QueueTrack
-
+async def test_ended_remote_track_is_forgotten():
     vc, _ = make_vc()
-    remote = _QueueTrack()
-    vc._handle_track(remote, 9, "p")
+    source = remote(9, "p")
+    base = source.track()
+    vc._handle_track(base, 9, "p")
     assert "p" in vc._remote_tracks
-    drain = vc._remote_tracks["p"][3]
-    vc._forget_producer("p")
-    await asyncio.sleep(0.05)
+    source._end()  # the participant left: the session ends the views
     assert "p" not in vc._remote_tracks
-    assert drain.cancelled() or drain.done()
+    assert base.readyState == "ended"
+
+
+async def test_forgetting_a_producer_stops_its_track():
+    vc, _ = make_vc()
+    base = remote(9, "p").track()
+    vc._handle_track(base, 9, "p")
+    vc._forget_producer("p")
+    assert "p" not in vc._remote_tracks and base.readyState == "ended"
 
 
 async def test_dict_payload_with_the_current_channel_does_not_migrate():
@@ -335,11 +248,10 @@ async def test_receiving_is_off_by_default():
 
 
 async def test_assigning_on_receive_track_after_connect_turns_receiving_on_and_hands_over_the_present():
-    from .test_webrtc import _QueueTrack
-
     vc, _ = make_vc()
     conn = vc._conn
-    conn.participants = [(_QueueTrack(), 5, "p1"), (_QueueTrack(), 6, "p2")]
+    conn.add_participant(5, "p1")
+    conn.add_participant(6, "p2")
     got = []
     vc.on_receive_track = lambda track, uid, pid: got.append((uid, pid))
     assert conn.receive_requests == 1
@@ -356,10 +268,8 @@ async def test_assigning_none_does_not_turn_receiving_on():
 
 
 async def test_callback_assigned_after_receiving_was_on_gets_the_known_tracks():
-    from .test_webrtc import _QueueTrack
-
     vc, _ = make_vc()
-    vc._handle_track(_QueueTrack(), 9, "known")
+    vc._handle_track(remote(9, "known").track(), 9, "known")
     got = []
     vc.on_receive_track = lambda track, uid, pid: got.append(pid)
     assert got == ["known"]
@@ -375,18 +285,18 @@ async def test_on_receive_track_can_be_assigned_from_another_thread():
 async def test_migration_keeps_receiving_only_when_it_is_needed():
     vc, _ = make_vc()
     await vc.on_voice_server_update(vserveru("t2", "ep2"))
-    await wait_for(lambda: len(FakeConn.instances) == 2 and FakeConn.instances[1].started)
-    assert FakeConn.instances[1].kwargs["receive"] is False
+    await wait_for(lambda: len(FakeSession.instances) == 2 and FakeSession.instances[1].started)
+    assert FakeSession.instances[1].kwargs["receive"] is False
 
     vc.on_receive_track = lambda *a: None
     await vc.on_voice_server_update(vserveru("t3", "ep3"))
-    await wait_for(lambda: len(FakeConn.instances) == 3 and FakeConn.instances[2].started)
-    assert FakeConn.instances[2].kwargs["receive"] is True
+    await wait_for(lambda: len(FakeSession.instances) == 3 and FakeSession.instances[2].started)
+    assert FakeSession.instances[2].kwargs["receive"] is True
 
     vc.on_receive_track = None
     await vc.on_voice_server_update(vserveru("t4", "ep4"))
-    await wait_for(lambda: len(FakeConn.instances) == 4 and FakeConn.instances[3].started)
-    assert FakeConn.instances[3].kwargs["receive"] is False
+    await wait_for(lambda: len(FakeSession.instances) == 4 and FakeSession.instances[3].started)
+    assert FakeSession.instances[3].kwargs["receive"] is False
 
 
 async def test_pause_and_resume_work_from_another_thread():
@@ -411,12 +321,15 @@ async def test_play_parameters_reach_the_encoder():
         bandwidth="wide",
         signal_type="voice",
     )
-    options = vc._conn.out_track._playback.encoder.options
-    assert options.application == "voip"
-    assert options.bitrate == 64000
-    assert options.fec is False
-    assert options.packet_loss == 30
-    assert options.cutoff == 8000
+    info = vc._player.sender.encoder_info()
+    assert (info["application"], info["bitrate"], info["fec"], info["packet_loss"], info["bandwidth"], info["signal"]) == (
+        2048,
+        64000,
+        0,
+        30,
+        1103,
+        3001,
+    )
     vc.stop()
 
 
@@ -428,12 +341,10 @@ async def test_stats_returns_the_connection_counters_or_nothing():
 
 
 async def test_replaced_callback_gets_the_known_tracks_and_nothing_twice():
-    from .test_webrtc import _QueueTrack
-
     vc, _ = make_vc()
     first, second = [], []
     vc.on_receive_track = lambda track, uid, pid: first.append(pid)
-    vc._handle_track(_QueueTrack(), 9, "p1")
+    vc._handle_track(remote(9, "p1").track(), 9, "p1")
     assert first == ["p1"]
     vc.on_receive_track = lambda track, uid, pid: second.append(pid)
     assert second == ["p1"]
@@ -442,22 +353,18 @@ async def test_replaced_callback_gets_the_known_tracks_and_nothing_twice():
 
 
 async def test_assignment_from_another_thread_does_not_deliver_twice():
-    from .test_webrtc import _QueueTrack
-
     vc, _ = make_vc()
-    vc._handle_track(_QueueTrack(), 9, "p1")
+    vc._handle_track(remote(9, "p1").track(), 9, "p1")
     got = []
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, lambda: setattr(vc, "on_receive_track", lambda t, u, p: got.append(p)))
-    vc._handle_track(_QueueTrack(), 10, "p2")
+    vc._handle_track(remote(10, "p2").track(), 10, "p2")
     await wait_for(lambda: "p1" in got)
     await asyncio.sleep(0.1)
     assert sorted(got) == ["p1", "p2"]
 
 
 async def test_same_bound_method_assigned_twice_does_not_replay():
-    from .test_webrtc import _QueueTrack
-
     class Cog:
         def __init__(self):
             self.got = []
@@ -467,7 +374,7 @@ async def test_same_bound_method_assigned_twice_does_not_replay():
 
     vc, _ = make_vc()
     cog = Cog()
-    vc._handle_track(_QueueTrack(), 9, "p1")
+    vc._handle_track(remote(9, "p1").track(), 9, "p1")
     vc.on_receive_track = cog.on_track
     vc.on_receive_track = cog.on_track  # a new bound-method object each time
     assert cog.got == ["p1"]

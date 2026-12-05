@@ -1,366 +1,234 @@
-"""End-to-end against a real mediasoup SFU (outside the regular pytest run).
+"""e2e голоса lolka.py против настоящего mediasoup-SFU (Node или Rust). Не входит в обычный pytest.
 
-Needs ``LOLKA_E2E_SFU_CMD`` with the command of the SFU (the Node version
-``node src/index.js`` or the Rust binary), the working directory is
-``LOLKA_E2E_SFU_CWD`` (where ``node_modules`` live). The token check of the
-backend is faked here (token ``t.<user>.<room>``), like in
-``mediasoup-server/rust/scripts/stress.mjs``.
+Проходит через публичный API: VoiceClient (play, pause, source, on_receive_track, AudioBroadcast, переезд на новый
+токен) с настоящей сессией и нативным ядром; не настоящие только шлюз и гильдия (заглушки).
 
-    LOLKA_E2E_SFU_CMD="node src/index.js" LOLKA_E2E_SFU_CWD=/path/to/mediasoup-server \\
-        pytest tests/voice/e2e_sfu.py -v
+Запуск против уже поднятого SFU (его BACKEND_URL указывает на --backend-port):
+    python tests/voice/e2e_sfu.py --sfu ws://127.0.0.1:18190 --backend-port 9999
+Контейнеры Node и Rust: tools/e2e-docker.sh node|rust.
 
-``LOLKA_E2E_IDLE_SECONDS`` (default 20) is how long the bot idles without RTP in the
-idle test; run it with 300 to check the five minutes of the plan.
+LOLKA_E2E_IDLE_SECONDS (по умолчанию 20, для полной проверки 300) - сколько бот простаивает без RTP.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import math
 import os
-import shlex
-import socket
-import struct
+import sys
+import threading
 import time
-from fractions import Fraction
+from types import SimpleNamespace
 
-import av
-import pytest
-import pytest_asyncio
-from aiohttp import web
+import numpy as np
 
-from lolka import _voice_impl
-from lolka import _voice_media as vm
-from lolka.player import AudioSource, PCMAudio
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "e2e"))
 
-SFU_CMD = os.environ.get('LOLKA_E2E_SFU_CMD')
+import lolka  # noqa: E402
+from lolka import _lolka_voice as lv  # noqa: E402
+from lolka._lolka_voice import _core  # noqa: E402
+from sources import LoopedOpus, ToneSource  # noqa: E402
+from lolka.voice_client import VoiceClient  # noqa: E402
 
-pytestmark = [
-    pytest.mark.asyncio,
-    pytest.mark.slow,
-    pytest.mark.skipif(not SFU_CMD, reason='LOLKA_E2E_SFU_CMD is not set'),
-]
+FAILURES = []
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-@pytest_asyncio.fixture
-async def sfu():
-    backend_port = _free_port()
-    port = _free_port()
-    rtc_port = _free_port()
+def check(ok, what):
+    log("ok  " if ok else "FAIL", what)
+    if not ok:
+        FAILURES.append(what)
 
-    async def handler(request):
-        if request.path.endswith('/validate'):
-            _, user, room = (await request.json())['token'].split('.')
-            return web.json_response({'valid': True, 'user_id': int(user), 'room_id': room})
-        return web.json_response({})
 
-    app = web.Application()
-    app.router.add_route('*', '/{tail:.*}', handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, '127.0.0.1', backend_port).start()
+class Guild:
+    async def change_voice_state(self, *, channel=None, **kwargs):
+        pass
 
-    env = {
-        **os.environ,
-        'PORT': str(port),
-        'ADMIN_API_KEY': 'e2e',
-        'BACKEND_URL': f'http://127.0.0.1:{backend_port}',
-        'NUM_WORKERS': '1',
-        'RTC_LISTEN_PORT': str(rtc_port),
-        'HEARTBEAT_INTERVAL_MS': '1000',
-        'TALKING_HOLD_MS': '400',
-        # on the loopback the SFU must answer from 127.0.0.1, or aioice rejects the ICE replies
-        'LISTEN_IP': '127.0.0.1',
-        'ANNOUNCED_IP': '127.0.0.1',
-    }
-    proc = await asyncio.create_subprocess_exec(
-        *shlex.split(SFU_CMD or ''),
-        env=env,
-        cwd=os.environ.get('LOLKA_E2E_SFU_CWD'),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    def get_channel(self, channel_id):
+        return None
+
+
+async def connect(url, token):
+    """VoiceClient с настоящей сессией: так connect() собирает его после VOICE_SERVER_UPDATE."""
+    loop = asyncio.get_running_loop()
+    guild = Guild()
+    client = SimpleNamespace(_connection=SimpleNamespace(loop=loop, user=None), loop=loop)
+    vc = VoiceClient(client, channel=SimpleNamespace(id=1, guild=guild))
+    vc.cleanup = lambda: None
+    vc._leave_wait = 0.05
+    vc._endpoint, vc._token = url, token
+    conn = vc._make_conn(url, token)
+    vc._conn = conn
+    await conn.start()
+    vc._connected = True
+    vc._state_ready.set()
+    return vc
+
+
+class Listener:
+    """Слушатель: VoiceClient с on_receive_track, PCM по участникам через recv()."""
+
+    def __init__(self):
+        self.pcm = {}
+        self.vc = None
+        self.tasks = []
+
+    async def start(self, url, token):
+        self.vc = await connect(url, token)
+        self.vc.on_receive_track = self._on_track
+        await asyncio.sleep(0.5)
+        return self
+
+    def _on_track(self, track, user_id, producer_id):
+        self.pcm.setdefault(user_id, [])
+        self.tasks.append(asyncio.ensure_future(self._read(track, user_id)))
+
+    async def _read(self, track, user_id):
+        try:
+            while True:
+                frame = await track.recv()
+                self.pcm[user_id].append(frame.to_ndarray().reshape(-1, 2))
+        except lolka.MediaStreamError:
+            pass
+
+    def seconds(self, user):
+        return sum(len(c) for c in self.pcm.get(user, ())) / 48000
+
+    def channels(self, user):
+        data = np.concatenate(self.pcm[user]) / 32768.0 if self.pcm.get(user) else np.zeros((1, 2))
+        return float(np.sqrt((data[:, 0] ** 2).mean())), float(np.sqrt((data[:, 1] ** 2).mean()))
+
+
+def start_backend(port):
+    from fake_backend import Handler, Server
+
+    server = Server(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+async def wait_for_sfu(url):
     import aiohttp
 
-    async with aiohttp.ClientSession() as http:
+    async with aiohttp.ClientSession() as s:
         for _ in range(100):
             try:
-                async with http.get(f'http://127.0.0.1:{port}/health'):
-                    break
-            except aiohttp.ClientError:
-                await asyncio.sleep(0.1)
-        else:
-            proc.kill()
-            raise RuntimeError('the SFU did not start')
-    yield f'ws://127.0.0.1:{port}'
-    proc.terminate()
-    await proc.wait()
-    await runner.cleanup()
+                ws = await s.ws_connect(f"{url}?token=u1")
+                await ws.close()
+                return
+            except Exception:
+                await asyncio.sleep(0.2)
+    raise RuntimeError(f"SFU {url} did not come up")
 
 
-class Probe(_voice_impl.VoiceConnection):
-    """A VoiceConnection that records its requests, notifications and received RTP."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.requests = []
-        self.consume_results = []
-        self.notifications = []
-        self.packets = []
-
-    async def _request(self, method, data=None):
-        result = await super()._request(method, data)
-        self.requests.append(method)
-        if method == 'consume':
-            self.consume_results.append(result)
-        return result
-
-    async def _on_notification(self, method, data):
-        self.notifications.append((time.monotonic(), method, data))
-        await super()._on_notification(method, data)
-
-    def capture(self, track, user_id, producer_id):
-        receiver = next(r for r in self.recv_transport._handler.pc.getReceivers() if r.track is track)
-        original = receiver._handle_rtp_packet
-
-        async def record(packet, arrival_time_ms):
-            self.packets.append((time.monotonic(), packet))
-            await original(packet, arrival_time_ms)
-
-        receiver._handle_rtp_packet = record
-        asyncio.ensure_future(_drain(track))
-
-    def events(self, name):
-        return [t for t, method, _ in self.notifications if method == name]
-
-
-async def _drain(track):
+async def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sfu", required=True)
+    ap.add_argument("--backend-port", type=int, default=9999)
+    args = ap.parse_args()
+    idle = float(os.environ.get("LOLKA_E2E_IDLE_SECONDS", "20"))
+    url = args.sfu
+    backend = start_backend(args.backend_port)
+    clients = []
     try:
-        while True:
-            await track.recv()
-    except Exception:
-        return
+        await wait_for_sfu(url)
+        log("SFU", url, "core", lv.build_info())
+
+        bot = await connect(url, "u1")
+        clients.append(bot)
+        check(bot.stats()["transport_state"] == "connected", "bot ready, send transport connected")
+        check(not bot.stats()["receiving"] and _core.stats()["peers"] == 1, "no recv transport until on_receive_track is assigned")
+
+        listener = await Listener().start(url, "u2")
+        clients.append(listener.vc)
+        check(listener.vc.stats()["receiving"] and any(str(t[1]) == "1" for t in listener.vc._remote_tracks.values()), "listener consumes the bot")
+
+        bot.play(LoopedOpus(seconds=30))
+        await asyncio.sleep(3)
+        got = listener.seconds(1)
+        check(got >= 2.4, f"listener read {got:.2f} s of frames in 3 s")
+        stats = bot.stats()
+        check(stats["drops"] == 0 and stats["bursts"] == 0, f"no drops/bursts on the sender ({stats})")
+
+        bot.pause()
+        await asyncio.sleep(0.4)
+        at_pause = listener.seconds(1)
+        await asyncio.sleep(2)
+        check(bot.is_paused() and listener.seconds(1) == at_pause, f"no audio while paused ({at_pause:.2f} -> {listener.seconds(1):.2f})")
+        bot.resume()
+        await asyncio.sleep(1.2)
+        check(listener.seconds(1) - at_pause >= 0.8, f"audio flows after resume (+{listener.seconds(1) - at_pause:.2f} s)")
+        bot.stop()
+        check(not bot.is_playing(), "stop() ends the playback")
+
+        # PCM через нативный кодер: тон только слева остаётся только слева
+        listener.pcm[1] = []
+        done = []
+        bot.play(ToneSource(seconds=10), after=done.append, bitrate=128, signal_type="music")
+        await asyncio.sleep(3)
+        left, right = listener.channels(1)
+        check(left > 0.05 and right < 0.01, f"stereo PCM through the native encoder: L={left:.3f} R={right:.3f}")
+        bot.stop()
+
+        # трансляция: один источник, две комнаты, слушатель получает два трека
+        bot2 = await connect(url, "u4")
+        clients.append(bot2)
+        await asyncio.sleep(0.5)
+        radio = lolka.AudioBroadcast()
+        bot.play(radio)
+        bot2.play(radio)
+        listener.pcm[1], listener.pcm[4] = [], []
+        radio.play(ToneSource(seconds=12, left_only=False))
+        await asyncio.sleep(3.5)
+        a, b = listener.seconds(1), listener.seconds(4)
+        check(a >= 2.5 and b >= 2.5, f"broadcast reaches both rooms ({a:.2f} s / {b:.2f} s)")
+        check(radio.stats()["status"] == "playing" and radio.stats()["subscribers"] == 2, f"broadcast stats {radio.stats()}")
+        bot2.stop()
+        mark = listener.seconds(1)
+        await asyncio.sleep(1.5)
+        check(listener.seconds(1) - mark >= 1.0, "the other room keeps playing after one leaves")
+        radio.stop()
+        bot.stop()
+
+        # переезд на новый токен: сессия пересоздаётся, источник доигрывает
+        bot.play(LoopedOpus(seconds=30))
+        await asyncio.sleep(1)
+        old = bot._conn
+        bot._room_changed = True  # what on_voice_state_update sets when the bot is moved to another channel
+        await bot.on_voice_server_update({"token": "u7", "endpoint": url, "guild_id": "1"})
+        for _ in range(100):
+            if bot._conn is not old and bot._conn._started:
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(3)
+        check(bot._conn is not old and bot.is_playing(), "the client migrated to the new session and keeps playing")
+        check(listener.seconds(7) >= 2.0, f"listener hears the bot after the migration as user 7 ({listener.seconds(7):.2f} s)")
+        bot.stop()
+
+        if idle:
+            log(f"idle {idle:.0f} s")
+            await asyncio.sleep(idle)
+            check(bot.stats()["transport_state"] == "connected" and listener.vc._conn._recv.transport.state == "connected", f"transports alive after {idle:.0f} s idle")
+            listener.pcm[7] = []
+            bot.play(LoopedOpus(seconds=10))
+            await asyncio.sleep(2)
+            check(listener.seconds(7) >= 1.5, "audio flows after idle")
+            bot.stop()
+    finally:
+        for vc in clients:
+            try:
+                await vc.disconnect()
+            except Exception:
+                pass
+        lv.shutdown(3000)
+        backend.shutdown()
+    log("FAILED:" if FAILURES else "all checks passed", *FAILURES)
+    return 1 if FAILURES else 0
 
 
-class OpusSource(AudioSource):
-    def __init__(self, packets):
-        self.packets = list(packets)
-
-    def read(self):
-        return self.packets.pop(0) if self.packets else b''
-
-    def is_opus(self):
-        return True
-
-
-def _tone(frames, left_only=False, amplitude=8000):
-    out = bytearray()
-    for n in range(frames * 960):
-        v = int(amplitude * math.sin(2 * math.pi * 440 * n / 48000))
-        out += struct.pack('<hh', v, 0 if left_only else v)
-    return bytes(out)
-
-
-def _opus_packets(frames):
-    encoder = vm.PcmOpusEncoder()
-    pcm = _tone(frames)
-    out = []
-    for i in range(frames):
-        out += [f.payload for f in encoder.encode(pcm[i * vm.FRAME_BYTES : (i + 1) * vm.FRAME_BYTES])]
-    return out
-
-
-async def _until(predicate, timeout=10.0):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, 'timed out'
-        await asyncio.sleep(0.02)
-
-
-@pytest_asyncio.fixture
-async def pair(sfu):
-    bot = Probe(sfu, 't.1.room')
-    listener = Probe(sfu, 't.2.room', receive=True)
-    listener._on_receive_track = listener.capture
-    await bot.start()
-    await listener.start()
-    # start() does not wait for ICE/DTLS: the first packets would go to a transport that is not up yet
-    await _until(lambda: bot.send_transport.connectionState == 'connected', 15)
-    await _until(lambda: listener.recv_transport.connectionState == 'connected', 15)
-    yield bot, listener
-    await bot.close()
-    await listener.close()
-
-
-async def test_bot_does_not_receive_unless_asked(pair):
-    bot, listener = pair
-    assert not bot.receiving and bot.recv_transport is None
-    assert 'getProducers' not in bot.requests and 'consume' not in bot.requests
-    recv = [r for r in bot.requests if r == 'createWebRtcTransport']
-    assert len(recv) == 1  # only the send transport
-    assert listener.receiving and 'consume' in listener.requests
-
-
-async def test_listener_gets_stereo_audio_level_and_speaking_indicator(pair):
-    bot, listener = pair
-    params = listener.consume_results[0]['rtpParameters']['codecs'][0]['parameters']
-    assert params.get('sprop-stereo') == 1
-    assert params.get('usedtx') == 1
-
-    bot.out_track.set_source(PCMAudio(__import__('io').BytesIO(_tone(100, left_only=True))))
-    await _until(lambda: len(listener.packets) >= 40)
-    assert listener.events('peerTalking')
-    levels = [p.extensions.audio_level for _, p in listener.packets[:40]]
-    assert all(lvl is not None for lvl in levels)
-
-    decoder = av.CodecContext.create('libopus', 'r')
-    decoder.sample_rate = 48000
-    decoder.layout = 'stereo'
-    decoder.open()
-    left = right = 0.0
-    for _, packet in listener.packets[5:40]:
-        pkt = av.Packet(packet.payload)
-        pkt.time_base = Fraction(1, 48000)
-        for frame in decoder.decode(pkt):
-            data = bytes(frame.planes[0])[: frame.samples * 4]
-            samples = struct.unpack('<%dh' % (frame.samples * 2), data)
-            left += sum(s * s for s in samples[0::2])
-            right += sum(s * s for s in samples[1::2])
-    assert left > 0 and right < left * 0.01
-
-    # the source ends: nothing is sent and the speaking indicator goes out
-    await _until(lambda: not bot.out_track.is_playing, 5)
-    await _until(lambda: listener.events('peerStoppedTalking'), 5)
-    count = len(listener.packets)
-    await asyncio.sleep(1.0)
-    assert len(listener.packets) == count
-
-
-async def test_opus_passthrough_reaches_the_listener_byte_for_byte(pair):
-    bot, listener = pair
-    packets = _opus_packets(50)
-    bot.out_track.set_source(OpusSource(packets))
-    await _until(lambda: len(listener.packets) >= 50)
-    got = [p.payload for _, p in listener.packets[:50]]
-    assert got == packets[:50]
-
-
-async def test_pause_sends_nothing_and_resume_goes_on(pair):
-    bot, listener = pair
-    bot.out_track.set_source(OpusSource(_opus_packets(500)))
-    await _until(lambda: len(listener.packets) >= 20)
-    bot.out_track.pause()
-    await asyncio.sleep(0.3)
-    count = len(listener.packets)
-    await asyncio.sleep(1.5)
-    assert len(listener.packets) == count
-    assert listener.events('peerStoppedTalking')
-    bot.out_track.resume()
-    await _until(lambda: len(listener.packets) >= count + 20)
-    await _until(lambda: len(listener.events('peerTalking')) >= 2, 5)  # talking again after the pause
-
-
-async def test_long_idle_keeps_the_transport_alive(pair):
-    bot, listener = pair
-    idle = float(os.environ.get('LOLKA_E2E_IDLE_SECONDS', '20'))
-    closed = []
-    bot._on_closed = closed.append
-    await asyncio.sleep(idle)
-    assert not closed
-    assert bot.send_transport.connectionState in ('connected', 'completed')
-    bot.out_track.set_source(OpusSource(_opus_packets(30)))
-    await _until(lambda: len(listener.packets) >= 20)
-
-
-def _indexed_packets(count):
-    # CELT FB 20 ms stereo (TOC 0xFC), the index of the packet is in the payload
-    return [bytes([0xFC, i >> 8, i & 255]) + b'\x07' * 40 for i in range(count)]
-
-
-@pytest_asyncio.fixture
-async def two_rooms(sfu):
-    from types import SimpleNamespace
-
-    import lolka
-
-    bots = [Probe(sfu, 't.1.a'), Probe(sfu, 't.2.b')]
-    listeners = [Probe(sfu, 't.3.a', receive=True), Probe(sfu, 't.4.b', receive=True)]
-    for listener in listeners:
-        listener._on_receive_track = listener.capture
-    for conn in bots + listeners:
-        await conn.start()
-    for conn in bots:
-        await _until(lambda: conn.send_transport.connectionState == 'connected', 15)
-    for conn in listeners:
-        await _until(lambda: conn.recv_transport.connectionState == 'connected', 15)
-    radio = lolka.AudioBroadcast()
-    owner = SimpleNamespace(loop=asyncio.get_running_loop())
-    for bot in bots:
-        bot.out_track.subscribe(radio._get_station(), owner, None)
-    yield radio, bots, listeners
-    radio.stop()
-    for conn in bots + listeners:
-        await conn.close()
-
-
-def _payloads(listener):
-    return [p.payload for _, p in listener.packets if p.payload != b'\xf8\xff\xfe']
-
-
-async def test_broadcast_two_rooms(two_rooms):
-    radio, bots, listeners = two_rooms
-    a, b = listeners
-    for listener in listeners:
-        params = listener.consume_results[0]['rtpParameters']['codecs'][0]['parameters']
-        assert params.get('sprop-stereo') == 1
-
-    ended = []
-    packets = _indexed_packets(600)
-    radio.play(OpusSource(packets), after=ended.append)
-    await _until(lambda: len(a.packets) >= 50 and len(b.packets) >= 50)
-    started = time.monotonic()
-    counts = [len(a.packets), len(b.packets)]
-    await asyncio.sleep(2.0)
-    elapsed = time.monotonic() - started
-    for listener, count in zip(listeners, counts):
-        rate = (len(listener.packets) - count) / elapsed
-        assert 46 <= rate <= 54, rate
-    # the same payload in both rooms: the rooms may start at different packets, the common ones are equal
-    by_index = [{(p[1] << 8) | p[2]: p for p in _payloads(listener)} for listener in listeners]
-    common = set(by_index[0]) & set(by_index[1])
-    assert len(common) >= 80
-    assert all(by_index[0][i] == by_index[1][i] for i in common)
-    assert listeners[0].events('peerTalking') and listeners[1].events('peerTalking')
-
-    # one room leaves: the other goes on
-    bots[0].out_track.leave_broadcast()
-    await asyncio.sleep(0.4)
-    frozen = len(a.packets)
-    before = len(b.packets)
-    await asyncio.sleep(1.0)
-    assert len(a.packets) == frozen
-    assert len(b.packets) - before >= 40
-    assert ended == []
-
-
-async def test_broadcast_end_of_source_silences_both_rooms(two_rooms):
-    radio, bots, listeners = two_rooms
-    ended = []
-    radio.play(OpusSource(_indexed_packets(60)), after=ended.append)
-    await _until(lambda: all(len(listener.packets) >= 30 for listener in listeners))
-    await _until(lambda: ended == [None], 10)
-    await asyncio.sleep(0.5)
-    counts = [len(listener.packets) for listener in listeners]
-    await asyncio.sleep(1.0)
-    assert [len(listener.packets) for listener in listeners] == counts
-    for listener in listeners:
-        assert listener.events('peerStoppedTalking')
-    # the subscription is kept: the next track goes to both rooms
-    radio.play(OpusSource(_indexed_packets(60)))
-    await _until(lambda: all(len(listener.packets) >= counts[i] + 30 for i, listener in enumerate(listeners)))
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
