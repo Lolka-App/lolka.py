@@ -571,8 +571,6 @@ async def test_stop_then_play_again_is_not_undone_by_the_late_after_of_the_first
 async def test_play_on_a_player_closed_in_between_raises_not_connected():
     vc, _ = make_vc()
     player = vc._player
-    radio = lolka.AudioBroadcast()
-    fakes.CREATED.append(radio._get_station())
     original = player.play_if_idle
 
     def closing(*args, **kwargs):

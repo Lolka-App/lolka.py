@@ -523,6 +523,35 @@ async def test_voice_client_api():
     assert vc.broadcast is None and other.voice_clients == []
 
 
+async def test_user_after_of_leaving_a_broadcast_may_play_another_one_without_deadlock():
+    # the callback runs outside ``_subscribe_lock``: under the lock the nested play() would wait for it forever
+    vc, _ = make_vc()
+    a, b = lolka.AudioBroadcast(), lolka.AudioBroadcast()
+    a.play(CountingSource(1000))
+    b.play(CountingSource(1000))
+    fakes.CREATED.append(a._station)
+    fakes.CREATED.append(b._station)
+    outcomes = []
+
+    def after(exc):
+        try:
+            vc.play(b)
+            outcomes.append(exc)
+        except BaseException as error:
+            outcomes.append(error)
+
+    vc.play(a, after=after)
+    assert vc.broadcast is a
+    vc.stop()
+    await until(lambda: len(outcomes) == 1)
+    assert outcomes == [None]
+    assert vc.broadcast is b and b.voice_clients == [vc] and a.voice_clients == []
+    assert vc.is_playing()
+    vc.stop()
+    a.stop()
+    b.stop()
+
+
 async def test_stop_leaves_with_after_once_and_disconnect_leaves_too():
     vc, _ = make_vc()
     vc._leave_wait = 0.05
