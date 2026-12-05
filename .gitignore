@@ -19,3 +19,6 @@ build/*
 uv.lock*
 pylock*.toml
 .DS_Store
+
+# вложенный голосовой слой: манифест хешей бинарей нужен в репозитории
+!lolka/_lolka_voice/MANIFEST.json

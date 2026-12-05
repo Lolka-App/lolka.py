@@ -1,0 +1,27 @@
+{
+  "files": {
+    "__init__.py": "c7aa3783cbf66340dfdba16d0960be44bfc979b3adcaaae4d067ab6dfce644ff",
+    "_loader.py": "06547dff4a80185d1cc9f0497cabc4b64515be0734bb496d67640027cb6e764e",
+    "_native/linux-aarch64/_core.abi3.so": "8cf004b84d0728304cb9e0d9846d972a1d61733f3ce5110cf61e609195b876b9",
+    "_native/macos-arm64/_core.abi3.so": "802ea7dc41e9cf30f3fe16fb13766b674275676b6bf72cc8d1d47093178ba192",
+    "_native/macos-arm64/_core.cp310.so": "28952a5098e8617d027fe973d7debc9f6c01e0135b89a7cca32bfe1a48698da0",
+    "_native/macos-arm64/_core.cp311.so": "16588cd77ec776008a486d40c903072a75ca7eb3cf2580fbe9a1b1ac897ac1e0",
+    "_version.py": "91447944015cec709e8aa7655f7e9d64e1e4508e7023a57fe3746911c0fc6fed",
+    "caps.py": "cde9cc2f0f409c18e997428d49e46b30879f080b1039aba9e73ae5121106d78d",
+    "errors.py": "1fe223a8c15bfedc9218700729e2acfd4d1bae46c3ef9a3efde4f4bd231dae82",
+    "events.py": "ed65a8746963e9b0f1bef049e14edf3ead9ba342046d0d5cf8db4b7d00e7a07d",
+    "lifecycle.py": "aaed95dad349c247792c9b0ee80cd27ecc4daff5a359f0381ed07f7845f0ff69",
+    "ogg.py": "1f06b648e64087ab763230c3145487abea4bcf0ddd13a262a5389f5eaea5e373",
+    "player.py": "aa6b4bf9edb386c908b608af72e5c09989f5bc3f7cf2ade7200af497e09c10be",
+    "receive.py": "41bdd2db42d3b00d19190259d458c0dcc4368e1e528730aaf056b8dbf5c06ab4",
+    "sdp.py": "b7b9de0ee7a4f7bd7e988683a5c780e6681e71210a7678defe95373da5c327eb",
+    "session.py": "522b80973dc9af1d571a717cbcabc8695c4c379549b73afdfd14360557c8a8cd",
+    "signaling.py": "b8aa68c1af9712823749b36246f768058b6fe79fac2c5fbc98aca015bec06f3b",
+    "transport.py": "1c145175a30cf4e08e6d41db31f87fe48dbbe319609c59fe88fe567bc636ec53"
+  },
+  "platforms": [
+    "linux-aarch64",
+    "macos-arm64"
+  ],
+  "version": "0.1.0"
+}

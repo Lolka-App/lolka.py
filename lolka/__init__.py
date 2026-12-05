@@ -91,6 +91,17 @@ version_info: VersionInfo = VersionInfo(major=2, minor=7, micro=1, releaselevel=
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
+
+def __getattr__(name: str):
+    # MediaStreamError lives in the native voice layer; importing it loads the native core, which must not
+    # happen on ``import lolka`` (bots without voice, platforms without the core)
+    if name == 'MediaStreamError':
+        from ._lolka_voice.errors import MediaStreamError
+
+        return MediaStreamError
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
 # This is a backwards compatibility hack and should be removed in v3
 # Essentially forcing the exception to have different base classes
 # In the future, this should only inherit from ClientException
