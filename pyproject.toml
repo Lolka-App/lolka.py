@@ -36,9 +36,9 @@ Homepage = "https://github.com/Lolka-App/lolka.py"
 dependencies = { file = "requirements.txt" }
 
 [project.optional-dependencies]
-# lolka voice работает из коробки (WebRTC-зависимости в основном requirements.txt).
-# Пустой extra оставлен для обратной совместимости с `lolka.py[voice]`.
-voice = []
+# Голос работает из коробки: нативное ядро лежит внутри пакета. Extra нужен только тем, кто читает
+# чужой звук через VoiceClient.on_receive_track (RemoteAudioTrack.recv() отдаёт av.AudioFrame).
+voice = ["av>=14,<20"]
 docs = [
     "sphinx==4.4.0",
     "sphinxcontrib_trio==1.1.2",
@@ -68,6 +68,7 @@ test = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-mock",
+    "av>=14,<20",
     "typing-extensions>=4.3,<5",
     "tzdata; sys_platform == 'win32'",
 ]
@@ -85,12 +86,17 @@ packages = [
     "lolka.app_commands",
     "lolka.ext.commands",
     "lolka.ext.tasks",
+    "lolka._lolka_voice",
 ]
 include-package-data = true
 
+[tool.setuptools.package-data]
+# нативное ядро голоса: бинари под каждую платформу внутри колеса py3-none-any
+"lolka._lolka_voice" = ["_native/*/*", "MANIFEST.json"]
+
 [tool.ruff]
 line-length = 125
-extend-exclude = ["docs", "tests"]
+extend-exclude = ["docs", "tests", "lolka/_lolka_voice"]
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
@@ -102,6 +108,7 @@ quote-style = "single"
 [tool.coverage.run]
 omit = [
     "lolka/__main__.py",
+    "lolka/_lolka_voice/*",
     "lolka/types/*",
     "*/_types.py",
 ]
@@ -124,6 +131,7 @@ include = [
 ]
 exclude = [
     "**/__pycache__",
+    "lolka/_lolka_voice",
     "build",
     "dist",
     "docs",
@@ -135,4 +143,4 @@ typeCheckingMode = "basic"
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
-markers = ["slow: loopback tests of two aiortc peers in one process"]
+markers = ["slow: tests against a real SFU (tests/voice/e2e_sfu.py)"]
