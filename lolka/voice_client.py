@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import threading
 from typing import Any, Callable, List, Optional, Tuple, TYPE_CHECKING, Union
 
 from .errors import ClientException
@@ -271,6 +272,8 @@ class VoiceClient(VoiceProtocol):
         self._room_changed: bool = False
         self._channel_id: Any = getattr(channel, 'id', None)
         self._moved: asyncio.Event = asyncio.Event()
+        # joining a broadcast reads and rolls back ``_broadcast``: one thread at a time
+        self._subscribe_lock = threading.Lock()
         self._kick_grace: float = 5.0
         self._disconnecting: bool = False
         self._left: asyncio.Event = asyncio.Event()
@@ -787,13 +790,14 @@ class VoiceClient(VoiceProtocol):
                 after(exc)
 
         station = broadcast._get_station()
-        previous = self._broadcast
-        broadcast._add_client(self)
-        self._broadcast = broadcast
-        if not player.follow_if_idle(station, _after):
-            self._broadcast = previous
-            broadcast._forget_client(self)
-            raise ClientException('Already playing audio.')
+        with self._subscribe_lock:
+            previous = self._broadcast
+            broadcast._add_client(self)
+            self._broadcast = broadcast
+            if not player.follow_if_idle(station, _after):
+                self._broadcast = previous
+                broadcast._forget_client(self)
+                raise ClientException('Already playing audio.')
 
     @property
     def broadcast(self) -> Optional[AudioBroadcast]:

@@ -29,6 +29,7 @@ import io
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -487,3 +488,44 @@ async def test_concurrent_subscribe_joins_only_one_broadcast_and_a_failed_one_le
     assert all(radio.stats()["subscribers"] == (1 if radio is joined else 0) for radio in radios)
     vc.play(joined)  # the same broadcast again changes nothing
     assert vc.broadcast is joined and joined.voice_clients == [vc]
+
+
+async def test_losing_subscriber_does_not_roll_back_the_winner():
+    # without the lock: both threads read the previous broadcast (None), A follows, then B sets itself, is refused and
+    # puts None over A, so the client plays A while ``vc.broadcast`` is None
+    vc, _ = make_vc()
+    fast, slow = lolka.AudioBroadcast(), lolka.AudioBroadcast()
+    for radio in (fast, slow):
+        radio.play(Tracked())
+        fakes.CREATED.append(radio._station)
+
+    def delayed(radio, delay):
+        original = radio._add_client
+
+        def add(client):
+            original(client)
+            time.sleep(delay)
+
+        radio._add_client = add
+
+    delayed(fast, 0.002)
+    delayed(slow, 0.02)
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def attempt(name, radio):
+        barrier.wait()
+        try:
+            vc.play(radio)
+            outcomes[name] = "joined"
+        except voice_client_module.ClientException:
+            outcomes[name] = "busy"
+
+    threads = [threading.Thread(target=attempt, args=(name, radio)) for name, radio in (("fast", fast), ("slow", slow))]
+    for thread in threads:
+        thread.start()
+    await asyncio.get_running_loop().run_in_executor(None, lambda: [t.join() for t in threads])
+    assert sorted(outcomes.values()) == ["busy", "joined"]
+    winner, loser = (fast, slow) if outcomes["fast"] == "joined" else (slow, fast)
+    assert vc.broadcast is winner and vc._player.feed is winner._station
+    assert winner.voice_clients == [vc] and loser.voice_clients == []
