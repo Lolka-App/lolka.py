@@ -760,18 +760,23 @@ class VoiceClient(VoiceProtocol):
         player = self._player
         if player is None or self._conn is None:
             raise ClientException('Not connected to voice.')
-        started = player.play_if_idle(
-            source,
-            _after,
-            {
-                'application': application,
-                'bitrate': bitrate,
-                'fec': fec,
-                'expected_packet_loss': expected_packet_loss,
-                'bandwidth': bandwidth,
-                'signal_type': signal_type,
-            },
-        )
+        try:
+            started = player.play_if_idle(
+                source,
+                _after,
+                {
+                    'application': application,
+                    'bitrate': bitrate,
+                    'fec': fec,
+                    'expected_packet_loss': expected_packet_loss,
+                    'bandwidth': bandwidth,
+                    'signal_type': signal_type,
+                },
+            )
+        except RuntimeError as exc:
+            if not player._closed:
+                raise
+            raise ClientException('Not connected to voice.') from exc
         if not started:
             raise ClientException('Already playing audio.')
 
@@ -784,8 +789,11 @@ class VoiceClient(VoiceProtocol):
 
         # runs in a helper thread, like the ``after`` of a single source
         def _after(exc: Optional[Exception]) -> None:
-            if self.broadcast is not broadcast:
-                broadcast._forget_client(self)
+            # the check and the removal are atomic with the subscription of this client (a new play(broadcast) may be
+            # in the middle of it); the user's callback runs outside the lock
+            with self._subscribe_lock:
+                if self.broadcast is not broadcast:
+                    broadcast._forget_client(self)
             if after is not None:
                 after(exc)
 
@@ -794,7 +802,15 @@ class VoiceClient(VoiceProtocol):
             previous = self._broadcast
             broadcast._add_client(self)
             self._broadcast = broadcast
-            if not player.follow_if_idle(station, _after):
+            try:
+                followed = player.follow_if_idle(station, _after)
+            except RuntimeError as exc:
+                self._broadcast = previous
+                broadcast._forget_client(self)
+                if not player._closed:
+                    raise
+                raise ClientException('Not connected to voice.') from exc
+            if not followed:
                 self._broadcast = previous
                 broadcast._forget_client(self)
                 raise ClientException('Already playing audio.')

@@ -529,3 +529,113 @@ async def test_losing_subscriber_does_not_roll_back_the_winner():
     winner, loser = (fast, slow) if outcomes["fast"] == "joined" else (slow, fast)
     assert vc.broadcast is winner and vc._player.feed is winner._station
     assert winner.voice_clients == [vc] and loser.voice_clients == []
+
+
+async def test_stop_then_play_again_is_not_undone_by_the_late_after_of_the_first_subscription(monkeypatch):
+    # the leave callback of the first subscription runs in its own thread: if it checks between _add_client and the
+    # follow of the second play(radio), it used to remove the client from radio.voice_clients
+    from lolka._lolka_voice import player as player_module
+
+    def slow_leave(after):
+        if after is None:
+            return
+
+        def run():
+            time.sleep(0.01)
+            after(None)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    monkeypatch.setattr(player_module, "dispatch_leave", slow_leave)
+    vc, _ = make_vc()
+    radio = lolka.AudioBroadcast()
+    radio.play(Tracked())
+    fakes.CREATED.append(radio._station)
+    original = radio._add_client
+    calls = []
+
+    def slow_add(client):
+        original(client)
+        if calls:
+            time.sleep(0.03)  # the second subscription
+        calls.append(1)
+
+    radio._add_client = slow_add
+    vc.play(radio)
+    vc.stop()
+    vc.play(radio)
+    await asyncio.sleep(0.2)
+    assert vc.broadcast is radio and radio.voice_clients == [vc]
+
+
+async def test_play_on_a_player_closed_in_between_raises_not_connected():
+    vc, _ = make_vc()
+    player = vc._player
+    radio = lolka.AudioBroadcast()
+    fakes.CREATED.append(radio._get_station())
+    original = player.play_if_idle
+
+    def closing(*args, **kwargs):
+        player.close()
+        return original(*args, **kwargs)
+
+    player.play_if_idle = closing
+    with pytest.raises(voice_client_module.ClientException, match="Not connected"):
+        vc.play(Tracked())
+    player.play_if_idle = original
+
+
+async def test_subscribe_to_a_player_closed_in_between_rolls_back_and_raises_not_connected():
+    vc, _ = make_vc()
+    player = vc._player
+    radio = lolka.AudioBroadcast()
+    radio.play(Tracked())
+    fakes.CREATED.append(radio._station)
+    original = player.follow_if_idle
+
+    def closing(*args, **kwargs):
+        player.close()
+        return original(*args, **kwargs)
+
+    player.follow_if_idle = closing
+    with pytest.raises(voice_client_module.ClientException, match="Not connected"):
+        vc.play(radio)
+    assert vc._broadcast is None and radio.voice_clients == []
+
+
+async def test_follow_and_rollback_are_inside_the_subscribe_lock():
+    # the first caller waits 20 ms before the real follow: a lock that covers only the read and the assignment lets
+    # the second one read the same ``previous`` and roll the winner back
+    vc, _ = make_vc()
+    a, b = lolka.AudioBroadcast(), lolka.AudioBroadcast()
+    for radio in (a, b):
+        radio.play(Tracked())
+        fakes.CREATED.append(radio._station)
+    original = vc._player.follow_if_idle
+    first = []
+
+    def slow_follow(*args, **kwargs):
+        if not first:
+            first.append(1)
+            time.sleep(0.02)
+        return original(*args, **kwargs)
+
+    vc._player.follow_if_idle = slow_follow
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def attempt(name, radio):
+        barrier.wait()
+        try:
+            vc.play(radio)
+            outcomes[name] = "joined"
+        except voice_client_module.ClientException:
+            outcomes[name] = "busy"
+
+    threads = [threading.Thread(target=attempt, args=(name, radio)) for name, radio in (("a", a), ("b", b))]
+    for thread in threads:
+        thread.start()
+    await asyncio.get_running_loop().run_in_executor(None, lambda: [t.join() for t in threads])
+    assert sorted(outcomes.values()) == ["busy", "joined"]
+    winner, loser = (a, b) if outcomes["a"] == "joined" else (b, a)
+    assert vc.broadcast is winner and winner.voice_clients == [vc] and loser.voice_clients == []
