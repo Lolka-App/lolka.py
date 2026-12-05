@@ -28,6 +28,11 @@ def packet(i):
     return bytes([0xFC, i >> 8, i & 255]) + b'\x07' * 20
 
 
+def packet_5ms(i):
+    # CELT FB 5 ms stereo (TOC 0xEC): four packets per 20 ms
+    return bytes([0xEC, i >> 8, i & 255]) + b'\x07' * 20
+
+
 def index(frame):
     return frame.payload[1] * 256 + frame.payload[2]
 
@@ -43,8 +48,9 @@ def tone(frames):
 class CountingSource(AudioSource):
     """Opus source with a counter of read() calls; ``start`` shifts the indexes of the packets."""
 
-    def __init__(self, count, start=0, error_at=None):
-        self.packets = [packet(start + i) for i in range(count)]
+    def __init__(self, count, start=0, error_at=None, make=None):
+        make = make or packet
+        self.packets = [make(start + i) for i in range(count)]
         self.error_at = error_at
         self.reads = 0
         self.cleaned = 0
@@ -65,22 +71,22 @@ class CountingSource(AudioSource):
 class Room:
     """A room: its own track and a task that pulls frames from it like aiortc does."""
 
-    def __init__(self, radio, after='record'):
+    def __init__(self, radio, after='record', pull=True):
         self.owner = SimpleNamespace(loop=asyncio.get_running_loop())
         self.track = _voice_impl.SourceAudioTrack()
         self.frames = []
         self.times = []
         self.left = []
         self.stall_until = 0.0
-        self.task = asyncio.ensure_future(self._run())
+        self.task = asyncio.ensure_future(self._run()) if pull else None
         self.track.subscribe(radio._get_station(), self.owner, self.left.append if after == 'record' else after)
 
     async def _run(self):
         try:
             while True:
-                delay = self.stall_until - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
+                # the stall ends on a tick, like a delayed coroutine of the sender would wake up
+                while time.monotonic() < self.stall_until:
+                    await vm.get_pacer().wait()
                 frame = await self.track.next_frame()
                 self.frames.append(frame)
                 self.times.append(time.monotonic())
@@ -93,8 +99,12 @@ class Room:
     def real(self):
         return [f for f in self.frames if not f.silent]
 
+    def start(self):
+        self.task = asyncio.ensure_future(self._run())
+
     def close(self):
-        self.task.cancel()
+        if self.task is not None:
+            self.task.cancel()
         self.track.stop_source()
 
 
@@ -116,8 +126,8 @@ def rooms():
         radio.stop()
 
 
-def make_rooms(rooms, radio, count):
-    made = [Room(radio) for _ in range(count)]
+def make_rooms(rooms, radio, count, pull=True):
+    made = [Room(radio, pull=pull) for _ in range(count)]
     rooms.extend(made)
     if radio not in rooms.radios:
         rooms.radios.append(radio)
@@ -608,3 +618,208 @@ async def test_reader_thread_is_one_per_broadcast(rooms):
     radio.play(CountingSource(500))
     await asyncio.sleep(0.2)
     assert len(readers() - before) == 1
+
+
+class DyingSource(CountingSource):
+    """Ends like an ffmpeg source whose process died: empty read() and ``_current_error`` set."""
+
+    def __init__(self, count):
+        super().__init__(count)
+        self._current_error = None
+
+    def read(self):
+        data = super().read()
+        if not data:
+            self._current_error = RuntimeError('ffmpeg died')
+        return data
+
+
+async def test_error_of_a_dead_source_reaches_after_of_the_broadcast_only(rooms):
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    ended = []
+    radio.play(DyingSource(20), after=ended.append)
+    await until(lambda: len(ended) == 1)
+    assert isinstance(ended[0], RuntimeError) and str(ended[0]) == 'ffmpeg died'
+    await asyncio.sleep(0.3)
+    assert a.left == [] and b.left == []
+
+
+async def test_error_of_a_dead_source_reaches_after_of_a_single_play():
+    track = _voice_impl.SourceAudioTrack()
+    ended = []
+    track.set_source(DyingSource(20), ended.append)
+
+    async def drain():
+        while True:
+            await track.next_frame()
+
+    task = asyncio.ensure_future(drain())
+    await until(lambda: len(ended) == 1)
+    task.cancel()
+    assert isinstance(ended[0], RuntimeError)
+    track.stop_source()
+
+
+async def test_small_frames_survive_a_loop_stall_without_skipping(rooms):
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    radio.play(CountingSource(600, make=packet_5ms))
+    await until(lambda: len(a.real()) >= 100)
+    time.sleep(0.06)  # a stall of the event loop: three ticks, twelve 5 ms frames
+    await until(lambda: len(a.real()) >= 300 and len(b.real()) >= 300)
+    for room in (a, b):
+        indexes = [index(f) for f in room.real()]
+        assert indexes == list(range(indexes[0], indexes[0] + len(indexes)))
+        assert room.track.stats()['broadcast_skipped'] == 0
+    assert radio.stats()['resyncs'] == 0
+
+
+def longest_run(times, gap=0.004):
+    biggest = run = 1
+    for x, y in zip(times, times[1:]):
+        run = run + 1 if y - x < gap else 1
+        biggest = max(biggest, run)
+    return biggest
+
+
+@pytest.mark.parametrize('stall', [0.10, 0.16])
+async def test_room_catches_up_a_short_lag_by_three_frames_without_holes(rooms, stall):
+    radio = lolka.AudioBroadcast()
+    fast, slow = make_rooms(rooms, radio, 2)
+    radio.play(CountingSource(600))
+    await until(lambda: len(slow.real()) >= 10)
+    started = time.monotonic()
+    slow.stall_until = started + stall
+    await asyncio.sleep(1.0)
+    indexes = [index(f) for f in slow.real()]
+    assert indexes == list(range(indexes[0], indexes[0] + len(indexes)))
+    assert slow.track.stats()['broadcast_skipped'] == 0
+    assert longest_run([t for t in slow.times if t >= started + stall - 0.01]) <= vm.MAX_BURST
+
+
+async def test_digital_silence_in_the_middle_is_skipped_per_room(rooms):
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    ended = []
+    source = CountingSource(0)
+    source.packets = [packet(i) for i in range(10)] + [SILENT] * 20 + [packet(100 + i) for i in range(10)]
+    radio.play(source, after=ended.append)
+    await until(lambda: ended == [None])
+    await asyncio.sleep(0.3)
+    for room in (a, b):
+        frames = room.frames
+        last_before = max(i for i, f in enumerate(frames) if not f.silent and index(f) < 10)
+        first_after = min(i for i, f in enumerate(frames) if not f.silent and index(f) >= 100)
+        between = frames[last_before + 1 : first_after]
+        assert len(between) == vm.SILENT_FRAMES_SENT and all(f.silent for f in between)
+        assert room.track.stats()['silent_skipped'] == 15
+        assert frames[first_after].timestamp - frames[last_before].timestamp == 21 * 960  # 20 silent frames of the source and the frame itself
+
+
+async def test_room_whose_sender_does_not_pull_does_not_count_as_listener(rooms):
+    radio = lolka.AudioBroadcast()
+    source = CountingSource(1000)
+    (room,) = make_rooms(rooms, radio, 1, pull=False)
+    radio.play(source)
+    await until(lambda: radio.stats()['status'] == 'autopaused')
+    await asyncio.sleep(0.4)
+    assert radio.stats()['active_subscribers'] == 0 and radio.stats()['subscribers'] == 1
+    assert source.reads <= _voice_impl.READ_AHEAD_FRAMES + 1
+    room.start()
+    await until(lambda: radio.stats()['status'] == 'playing')
+    assert radio.stats()['active_subscribers'] == 1
+    await until(lambda: len(room.real()) >= 5)
+
+
+async def test_status_without_listeners_is_autopaused_before_and_after(rooms):
+    radio = lolka.AudioBroadcast()
+    radio.play(CountingSource(1000))
+    assert radio.stats()['status'] == 'autopaused'
+    (room,) = make_rooms(rooms, radio, 1)
+    await until(lambda: radio.stats()['status'] == 'playing')
+    room.track.leave_broadcast()
+    assert radio.stats()['status'] == 'autopaused'
+    radio.pause()
+    assert radio.stats()['status'] == 'paused'
+    radio.resume()
+    assert radio.stats()['status'] == 'autopaused'
+    radio.stop()
+    assert radio.stats()['status'] == 'idle'
+
+
+async def test_tap_frame_does_not_touch_the_frame_of_the_station(rooms):
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    b.track._sent = 10**6  # another RTP state: another offset than the room a has
+    radio.play(CountingSource(100))
+    await until(lambda: len(a.real()) >= 60 and len(b.real()) >= 60)
+    ring = radio._station._ring
+    stamps = [ring.get(i).timestamp for i in range(ring.head - 40, ring.head)]
+    assert {y - x for x, y in zip(stamps, stamps[1:])} == {960}
+    assert b.frames[0].timestamp >= 10**6
+    assert b.frames[0].timestamp - a.frames[0].timestamp > 500000
+    for fa, fb in zip(a.frames[:50], b.frames[:50]):
+        assert fa.payload is fb.payload
+    ring_frame = ring.get(ring.head - 1)
+    assert all(ring_frame is not f for f in a.frames + b.frames)
+
+
+async def test_timestamp_of_a_room_never_goes_back(rooms):
+    radio = lolka.AudioBroadcast()
+    (room,) = make_rooms(rooms, radio, 1)
+    radio.play(CountingSource(300))
+    await until(lambda: len(room.real()) >= 20)
+    forced = room.track._sent + 50 * 960
+    room.track._sent = forced
+    mark = len(room.frames)
+    await until(lambda: len(room.frames) >= mark + 10)
+    after = room.frames[mark:]
+    assert after[0].timestamp == forced
+    assert {y.timestamp - x.timestamp for x, y in zip(after, after[1:])} == {960}
+
+
+async def test_slow_start_of_the_source_gives_no_underruns(rooms):
+    class SlowStart(CountingSource):
+        def read(self):
+            if self.reads == 4:
+                time.sleep(0.3)
+            return super().read()
+
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    radio.play(SlowStart(100))
+    await until(lambda: len(a.real()) >= 60 and len(b.real()) >= 60)
+    assert radio.stats()['underruns'] == 0
+    for room in (a, b):
+        assert {y.timestamp - x.timestamp for x, y in zip(room.frames[:60], room.frames[1:60])} == {960}
+
+
+async def test_station_resyncs_after_a_long_stall_of_the_loop(rooms):
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    radio.play(CountingSource(600))
+    await until(lambda: len(a.real()) >= 20)
+    time.sleep(0.4)  # twenty ticks lost
+    await asyncio.sleep(0.5)
+    assert radio.stats()['resyncs'] == 1
+    for room in (a, b):
+        assert longest_run(room.times[-40:]) <= vm.MAX_BURST
+        steps = [y.timestamp - x.timestamp for x, y in zip(room.frames, room.frames[1:])]
+        assert max(steps) > 960 * 5  # the time of the stall is a gap in the timestamps
+
+
+async def test_short_room_pause_does_not_catch_up_the_missed_frames(rooms):
+    radio = lolka.AudioBroadcast()
+    a, b = make_rooms(rooms, radio, 2)
+    radio.play(CountingSource(600))
+    await until(lambda: len(a.real()) >= 20 and len(b.real()) >= 20)
+    a.track.pause()
+    last = index(a.real()[-1])
+    await asyncio.sleep(0.15)  # a lag of seven frames: below the limit where a tap jumps by itself
+    a.track.resume()
+    mark = len(a.frames)
+    await until(lambda: any(not f.silent for f in a.frames[mark:]))
+    first = next(f for f in a.frames[mark:] if not f.silent)
+    assert index(first) >= last + 6
+    assert a.track.stats()['broadcast_skipped'] == 0

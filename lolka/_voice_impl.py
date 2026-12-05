@@ -254,7 +254,9 @@ class _Playback:
                 except Exception as exc:
                     end = _End(exc, self)
                 else:
-                    end = _End(None, self)
+                    # источник мог закончиться из-за ошибки (умер ffmpeg): её видит after, как у AudioPlayer
+                    error = getattr(self.source, '_current_error', None)
+                    end = _End(error if isinstance(error, Exception) else None, self)
                 if self._stop.is_set():
                     return
                 # cleanup строго до after: обе стороны (after и cleanup) видят
@@ -338,9 +340,9 @@ class SourceAudioTrack(MediaStreamTrack):
         ``encoder_options`` – параметры кодирования PCM-источника (``application``,
         ``bitrate``, ``fec``, ``expected_packet_loss``, ``bandwidth``); Opus-источнику они не нужны.
         """
-        self.leave_broadcast()
         slot = _EncoderSlot(EncoderOptions.from_dict(encoder_options))
         with self._lock:
+            self.leave_broadcast()
             old = self._playback
             self._playback = _Playback(source, after, wait_for=old, encoder=slot)
             self._paused = False

@@ -69,7 +69,7 @@ RESYNC_FRAMES = 10
 LATE_TICK_SECONDS = 0.005
 # Трансляция: кольцо готовых кадров станции, на сколько кадров подписка может отстать,
 # сколько кадров нужно в очереди источника перед первой публикацией.
-RING_FRAMES = 32
+RING_FRAMES = 104
 TAP_MAX_LAG = RESYNC_FRAMES
 START_FRAMES = 5
 
@@ -464,14 +464,18 @@ class RingTap:
         self.cursor = self.ring.head
 
     def take(self) -> Optional[OpusFrame]:
-        head = self.ring.head
-        lag = head - self.cursor
-        if lag > TAP_MAX_LAG:
-            self.skipped += lag - 1
-            self.cursor = head - 1
-        frame = self.ring.get(self.cursor)
-        if frame is None:
+        ring = self.ring
+        head = ring.head
+        if head <= self.cursor:
             return None
+        newest = ring.get(head - 1)
+        frame = ring.get(self.cursor)
+        # отставание меряется во времени (по позициям кадров станции), а не в кадрах:
+        # кадры бывают по 2.5 и 5 мс
+        if frame is None or newest.timestamp - frame.timestamp >= TAP_MAX_LAG * SAMPLES_PER_FRAME:
+            self.skipped += head - 1 - self.cursor
+            self.cursor = head - 1
+            frame = newest
         self.cursor += 1
         return frame
 
@@ -548,7 +552,7 @@ class Pacer:
         for fut in waiters:
             if not fut.done():
                 fut.set_result(late)
-        if self._drivers:
+        if self._drivers and self._handle is None:
             self._next = max(self.fired + 1, self.tick() + 1)
             self._schedule()
 

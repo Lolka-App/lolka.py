@@ -153,6 +153,12 @@ class Station:
         self._status = status
         self._wake_taps()
 
+    def _autopause_if_unheard(self) -> None:
+        """Без подписчиков при ``no_subscriber='pause'`` играющая станция стоит на автопаузе (под lock)."""
+        if self._playback is not None and not self._paused and not self._taps and self.no_subscriber == 'pause':
+            self._realign = True
+            self._set_status('autopaused')
+
     def _wake_taps(self) -> None:
         for tap in list(self._taps):
             tap.track._notify()
@@ -192,11 +198,7 @@ class Station:
             loop = self._loop
             if loop is None:
                 return
-            want = (
-                self._playback is not None
-                and not self._paused
-                and (bool(self._taps) or self.no_subscriber == 'play')
-            )
+            want = self._playback is not None and not self._paused and (bool(self._taps) or self.no_subscriber == 'play')
         pacer = get_pacer(loop)
         if want and not self._driving:
             self._driving = True
@@ -225,6 +227,7 @@ class Station:
             self._status = 'buffering'
             if old is not None:
                 old.stop(cleanup=True)
+            self._autopause_if_unheard()
             self._wake_taps()
         self._request_sync()
         if old is not None:
@@ -259,6 +262,7 @@ class Station:
             if pb is not None:
                 self._realign = True
                 self._set_status('playing' if pb.delivered else 'buffering')
+                self._autopause_if_unheard()
         self._request_sync()
 
     # подписки
@@ -281,14 +285,7 @@ class Station:
                 self._taps.remove(tap)
             except ValueError:
                 return
-            if (
-                not self._taps
-                and self.no_subscriber == 'pause'
-                and self._playback is not None
-                and not self._paused
-            ):
-                self._realign = True
-                self._set_status('autopaused')
+            self._autopause_if_unheard()
         self._request_sync()
 
     # часы

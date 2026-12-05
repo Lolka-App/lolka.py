@@ -160,8 +160,10 @@ An ``AudioBroadcast`` reads and encodes the audio once and plays it in every cha
     vc.stop()                        # takes only this channel out of the broadcast (on_leave(None))
 
     radio.pause(); radio.resume(); radio.stop()   # in all channels at once
-    radio.source = lolka.PCMVolumeTransformer(radio.source)   # like vc.source
 
+- Volume is the same in all channels: for a PCM source (``FFmpegPCMAudio``) you can wrap it with
+  ``radio.source = lolka.PCMVolumeTransformer(radio.source)``, like ``vc.source``, but that costs CPU
+  (Opus sources cannot be wrapped: set the volume in ffmpeg instead).
 - ``radio.play()``, ``stop()``, ``pause()``, ``resume()`` and ``source`` work in all channels at once; ``after`` is called
   once per track, with the same rules as for ``vc.play()``. When a track ends the channels stay in the broadcast, so the next
   ``radio.play()`` – for example from ``after`` – goes to all of them.
@@ -178,7 +180,7 @@ An ``AudioBroadcast`` reads and encodes the audio once and plays it in every cha
   separate source for each channel.
 - ``vc.broadcast`` is the broadcast of the client, ``radio.voice_clients`` are its channels, ``radio.stats()`` has the
   counters of the broadcast and ``vc.stats()`` shows ``broadcast`` and ``broadcast_skipped``.
-- If ffmpeg dies, ``after(error)`` arrives once, all channels go quiet but stay subscribed, and the next ``radio.play()``
+- If ffmpeg dies, ``after(error)`` arrives once with the error, all channels go quiet but stay subscribed, and the next ``radio.play()``
   sounds in all of them.
 - A broadcast works inside one process, and all its channels must belong to the same event loop. If the bot runs in several
   processes, make a broadcast in each of them: the audio is then read once per process, not once per channel.
