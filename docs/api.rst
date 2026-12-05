@@ -173,6 +173,14 @@ PCMVolumeTransformer
 .. autoclass:: PCMVolumeTransformer
     :members:
 
+AudioBroadcast
+~~~~~~~~~~~~~~~
+
+.. attributetable:: AudioBroadcast
+
+.. autoclass:: AudioBroadcast
+    :members:
+
 Opus Library
 ~~~~~~~~~~~~~
 
