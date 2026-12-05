@@ -1,0 +1,16 @@
+Third-party components compiled into the lolka-voice native core and their licenses.
+The full texts are in the LICENSE-*.txt files next to this one.
+
+libdatachannel   MPL-2.0       https://github.com/paullouisageneau/libdatachannel (tag v0.24.6)
+libjuice         MPL-2.0       https://github.com/paullouisageneau/libjuice (the revision pinned by libdatachannel v0.24.6)
+libsrtp          BSD-3-Clause  https://github.com/cisco/libsrtp (the revision pinned by libdatachannel v0.24.6)
+usrsctp          BSD-3-Clause  https://github.com/sctplab/usrsctp (the revision pinned by libdatachannel v0.24.6)
+plog             MIT           https://github.com/SergiusTheBest/plog (the revision pinned by libdatachannel v0.24.6)
+nlohmann/json    MIT           https://github.com/nlohmann/json (the revision pinned by libdatachannel v0.24.6)
+Opus             BSD-3-Clause  https://github.com/xiph/opus (tag v1.5.2)
+OpenSSL          Apache-2.0    https://github.com/openssl/openssl (tag openssl-3.5.4, built statically)
+node-addon-api   MIT           https://github.com/nodejs/node-addon-api (Node-API addon only)
+node-api-headers MIT           https://github.com/nodejs/node-api-headers (Node-API addon only)
+nanobind         BSD-3-Clause  https://github.com/wjakob/nanobind (Python extension only)
+
+The MPL-2.0 components (libdatachannel, libjuice) are used unmodified; their source is available at the URLs above.

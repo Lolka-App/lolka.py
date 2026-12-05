@@ -536,6 +536,8 @@ class RecvSession:
             try:
                 bound = []
                 for track in list(self._consumers.values()):
+                    if self.closed:
+                        break
                     try:
                         consumer = await self._request(
                             "consume", {"transportId": params["id"], "producerId": track.producer_id, "rtpCapabilities": recv_capabilities(self._opus)}

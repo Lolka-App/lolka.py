@@ -61,6 +61,7 @@ class VoiceSession:
         self._recv: Optional[RecvSession] = None
         self._receive_wanted = receive
         self._receiving = False
+        self._producers_synced = False
         self._receive_lock = asyncio.Lock()
         self._started = False
         self._close_notified = False
@@ -102,7 +103,8 @@ class VoiceSession:
         Приём, однажды включённый, остаётся до конца сессии: на сервере нельзя закрыть consumer.
         """
         self._receive_wanted = True
-        if self._started and not self._closed and not self._receiving:
+        # приём без синхронизации со списком продюсеров (getProducers упал) повторяется: consume уже дедуплицирует
+        if self._started and not self._closed and not (self._receiving and self._producers_synced):
             task = asyncio.ensure_future(self._enable_receive_task())
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -191,32 +193,36 @@ class VoiceSession:
     async def enable_receive(self) -> None:
         """Включить приём: recv-транспорт, getProducers, consume всех аудио-продюсеров. Идемпотентно."""
         async with self._receive_lock:
-            if self._receiving or self._closed:
+            if self._closed:
                 return
-            session = RecvSession(
-                self._request,
-                self.opus,
-                "lolka",
-                self.receiver,
-                self._deliver_track,
-                on_track_ended=self._track_ended,
-                on_error=self._recv_error,
-                max_closed_sections=self.recv_rebuild_threshold,
-            )
-            self._recv = session
-            try:
-                await session.start()
-                self._check_open()
-                self._receiving = True
-            except BaseException:
-                self._recv = None
-                session.close()
-                raise
-        res = await self._request("getProducers", {})
-        self._check_open()
-        for p in res.get("producers", []):
-            await self._consume(p.get("producerId"), p.get("userId"), p.get("kind"), p.get("peerId"))
+            if not self._receiving:
+                session = RecvSession(
+                    self._request,
+                    self.opus,
+                    "lolka",
+                    self.receiver,
+                    self._deliver_track,
+                    on_track_ended=self._track_ended,
+                    on_error=self._recv_error,
+                    max_closed_sections=self.recv_rebuild_threshold,
+                )
+                self._recv = session
+                try:
+                    await session.start()
+                    self._check_open()
+                    self._receiving = True
+                except BaseException:
+                    self._recv = None
+                    session.close()
+                    raise
+            if self._producers_synced:
+                return
+            res = await self._request("getProducers", {})
             self._check_open()
+            for p in res.get("producers", []):
+                await self._consume(p.get("producerId"), p.get("userId"), p.get("kind"), p.get("peerId"))
+                self._check_open()
+            self._producers_synced = True
 
     async def _consume(self, producer_id: Any, user_id: Any, kind: Any, peer_id: Any = None) -> None:
         # бот слушает только голос: видео-продюсеры (камера и т.п.) не потребляем
