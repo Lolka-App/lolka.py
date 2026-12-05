@@ -1,5 +1,7 @@
 """Вложенный слой и бинари ядра (lolka/_lolka_voice) совпадают с MANIFEST.json.
 
+С LOLKA_VENDORED_ROOT проверяется распакованное колесо или sdist вместо исходного дерева.
+
 С LOLKA_RELEASE_CHECK=1 (release.yml) дополнительно требуется полный набор: 7 платформ и три тега на каждой.
 """
 
@@ -11,7 +13,8 @@ import os
 
 import pytest
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lolka", "_lolka_voice")
+# LOLKA_VENDORED_ROOT - распакованный каталог lolka/_lolka_voice из колеса или sdist (release.yml проверяет dist/)
+ROOT = os.environ.get("LOLKA_VENDORED_ROOT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lolka", "_lolka_voice")
 PLATFORMS = {"linux-x86_64", "linux-aarch64", "linux-x86_64-musl", "linux-aarch64-musl", "macos-arm64", "macos-x86_64", "windows-x86_64"}
 TAGS = ("cp310", "cp311", "abi3")
 

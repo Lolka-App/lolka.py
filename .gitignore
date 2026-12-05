@@ -22,4 +22,4 @@ pylock*.toml
 
 # вложенный голосовой слой: манифест хешей бинарей нужен в репозитории
 !lolka/_lolka_voice/MANIFEST.json
-!lolka/_lolka_voice/_native/**
+!lolka/_lolka_voice/_native/**/*.pyd

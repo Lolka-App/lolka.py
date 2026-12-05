@@ -127,10 +127,14 @@ class RemoteAudioTrack:
             if self._ended:
                 raise MediaStreamError
             self._waiter = self._loop.create_future()
+            # вид, из которого ждут кадр, держится источником: задача чтения без собственных ссылок (как
+            # `ensure_future(read(track))` из синхронного колбэка) не должна умереть вместе с видом при сборке мусора
+            self._source._reading.add(self)
             try:
                 await self._waiter
             finally:
                 self._waiter = None
+                self._source._reading.discard(self)
 
 
 def _audio_frame(pts: int, chunk: bytes):
@@ -176,6 +180,7 @@ class RemoteAudio:
         self.announced = False  # on_track уже вызван
         self.mode = _core.MODE_NONE
         self._views: Dict[int, weakref.ref] = {}
+        self._reading: set = set()  # виды, из которых прямо сейчас ждут кадр (сильные ссылки)
         self._subs: List[PcmSubscription] = []
         self._set_mode: Optional[Callable[["RemoteAudio", int], None]] = None
 

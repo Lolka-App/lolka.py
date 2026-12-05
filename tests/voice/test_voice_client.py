@@ -434,3 +434,56 @@ async def test_unavailable_native_core_is_reported_by_the_client(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(RuntimeError, match="no native voice core for test-os"):
         make_vc()
+
+
+async def test_concurrent_play_starts_only_one_source():
+    vc, _ = make_vc()
+    barrier = threading.Barrier(8)
+    outcomes = []
+    sources = [Tracked() for _ in range(8)]
+
+    def attempt(source):
+        barrier.wait()
+        try:
+            vc.play(source)
+            outcomes.append("started")
+        except voice_client_module.ClientException:
+            outcomes.append("busy")
+
+    threads = [threading.Thread(target=attempt, args=(source,)) for source in sources]
+    for thread in threads:
+        thread.start()
+    await asyncio.get_running_loop().run_in_executor(None, lambda: [t.join() for t in threads])
+    assert outcomes.count("started") == 1 and outcomes.count("busy") == 7
+    await asyncio.sleep(0.1)
+    assert vc.source in sources and sum(1 for s in sources if s.cleaned.is_set()) == 0
+
+
+async def test_concurrent_subscribe_joins_only_one_broadcast_and_a_failed_one_leaves_no_trace():
+    vc, _ = make_vc()
+    radios = [lolka.AudioBroadcast() for _ in range(8)]
+    for radio in radios:
+        radio.play(Tracked())
+        fakes.CREATED.append(radio._station)
+    barrier = threading.Barrier(8)
+    outcomes = []
+
+    def attempt(radio):
+        barrier.wait()
+        try:
+            vc.play(radio)
+            outcomes.append("joined")
+        except voice_client_module.ClientException:
+            outcomes.append("busy")
+
+    threads = [threading.Thread(target=attempt, args=(radio,)) for radio in radios]
+    for thread in threads:
+        thread.start()
+    await asyncio.get_running_loop().run_in_executor(None, lambda: [t.join() for t in threads])
+    assert outcomes.count("joined") == 1 and outcomes.count("busy") == 7
+    joined = vc.broadcast
+    assert joined in radios
+    assert [radio for radio in radios if radio.voice_clients] == [joined]
+    assert all(radio.stats()["subscribers"] == (1 if radio is joined else 0) for radio in radios)
+    vc.play(joined)  # the same broadcast again changes nothing
+    assert vc.broadcast is joined and joined.voice_clients == [vc]

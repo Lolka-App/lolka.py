@@ -12,8 +12,8 @@
     "events.py": "ed65a8746963e9b0f1bef049e14edf3ead9ba342046d0d5cf8db4b7d00e7a07d",
     "lifecycle.py": "aaed95dad349c247792c9b0ee80cd27ecc4daff5a359f0381ed07f7845f0ff69",
     "ogg.py": "1f06b648e64087ab763230c3145487abea4bcf0ddd13a262a5389f5eaea5e373",
-    "player.py": "b6dc0eebc95155b72a90df4bb27693474f6c77e8d75da30d1ded52c4e92e3503",
-    "receive.py": "2d27d7d55ee80b7a97219d676b476b11c84e09fbc1a6883638ee937858ecb403",
+    "player.py": "dd4d59b16b0c46f5e276365cb077993b396fe8898278398c91081820ac523924",
+    "receive.py": "0c23547b0f7c5e88d31cf399d719f9601b5fd2843c5935cb31e808e2c9fd322a",
     "sdp.py": "b7b9de0ee7a4f7bd7e988683a5c780e6681e71210a7678defe95373da5c327eb",
     "session.py": "c26af67aaf7c48bb6cc3a1209a9e4decf0487363281118633895ffbb22b46740",
     "signaling.py": "b8aa68c1af9712823749b36246f768058b6fe79fac2c5fbc98aca015bec06f3b",
@@ -23,6 +23,6 @@
     "linux-aarch64",
     "macos-arm64"
   ],
-  "source_commit": "0ff5591115753a4fa228ea7b2eebafc4191a8322",
+  "source_commit": "baa7c5a71cf35e51dc0cc773e09dfe9808180b82",
   "version": "0.1.0"
 }

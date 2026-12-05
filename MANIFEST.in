@@ -4,4 +4,4 @@ include requirements.txt
 include lolka/bin/*
 include lolka/py.typed
 recursive-include lolka/_lolka_voice *
-global-exclude __pycache__ *.py[cod]
+global-exclude __pycache__ *.pyc *.pyo

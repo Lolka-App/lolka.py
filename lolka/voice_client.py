@@ -740,8 +740,6 @@ class VoiceClient(VoiceProtocol):
         if isinstance(source, AudioBroadcast):
             self._subscribe(source, after)
             return
-        if self.is_playing():
-            raise ClientException('Already playing audio.')
         if not isinstance(source, AudioSource):
             raise TypeError(f'source must be an AudioSource not {source.__class__.__name__}')
         if after is not None and not callable(after):
@@ -759,7 +757,7 @@ class VoiceClient(VoiceProtocol):
         player = self._player
         if player is None or self._conn is None:
             raise ClientException('Not connected to voice.')
-        player.set_source(
+        started = player.play_if_idle(
             source,
             _after,
             {
@@ -771,6 +769,8 @@ class VoiceClient(VoiceProtocol):
                 'signal_type': signal_type,
             },
         )
+        if not started:
+            raise ClientException('Already playing audio.')
 
     def _subscribe(self, broadcast: AudioBroadcast, after: Optional[Callable[[Optional[Exception]], Any]]) -> None:
         if after is not None and not callable(after):
@@ -778,10 +778,6 @@ class VoiceClient(VoiceProtocol):
         player = self._player
         if player is None or self._conn is None:
             raise ClientException('Not connected to voice.')
-        if self.broadcast is broadcast:
-            return
-        if self.is_playing():
-            raise ClientException('Already playing audio.')
 
         # runs in a helper thread, like the ``after`` of a single source
         def _after(exc: Optional[Exception]) -> None:
@@ -791,9 +787,13 @@ class VoiceClient(VoiceProtocol):
                 after(exc)
 
         station = broadcast._get_station()
+        previous = self._broadcast
         broadcast._add_client(self)
         self._broadcast = broadcast
-        player.follow(station, _after)
+        if not player.follow_if_idle(station, _after):
+            self._broadcast = previous
+            broadcast._forget_client(self)
+            raise ClientException('Already playing audio.')
 
     @property
     def broadcast(self) -> Optional[AudioBroadcast]:

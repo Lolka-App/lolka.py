@@ -232,6 +232,18 @@ class _SourcePlayer:
         if old is not None:
             dispatch_after(old, None)
 
+    def play_if_idle(self, source: Any, after: Optional[AfterCallback] = None, encoder_options: Optional[Dict[str, Any]] = None) -> bool:
+        """Атомарно: поставить источник, только если ничего не играет (источник на паузе и подписку на трансляцию без звука можно заменить).
+
+        `False` - уже играет, ничего не изменено. Проверка и замена идут под одним замком: два потока не заменят
+        источник друг у друга.
+        """
+        with self._lock:
+            if self.is_playing:
+                return False
+            self.set_source(source, after, encoder_options)
+            return True
+
     def _before_set_source(self) -> None:
         pass
 
@@ -389,6 +401,20 @@ class Player(_SourcePlayer):
         if old_feed is not None:
             dispatch_leave(old_after)
 
+    def follow_if_idle(self, feed: "FeedPlayer", after: Optional[AfterCallback] = None) -> bool:
+        """Атомарно: подписаться на `feed`, только если ничего не играет.
+
+        Уже подписан на этот `feed` - ничего не меняется и результат `True`. `False` - играет что-то другое, ничего
+        не изменено. Проверка и подписка идут под одним замком.
+        """
+        with self._lock:
+            if self._feed is feed:
+                return True
+            if self.is_playing:
+                return False
+            self.follow(feed, after)
+            return True
+
     def leave_feed(self) -> None:
         """Выйти из трансляции: уйдёт хвост тишины, `after` канала будет вызван."""
         with self._lock:
@@ -476,18 +502,6 @@ class FeedPlayer(_SourcePlayer):
             # новое поколение сняло паузу ядра; автопауза определяется по текущим подписчикам
             self._auto_paused = False
             self._evaluate_locked(self.feed.stats()["playable"])
-
-    def play_if_idle(self, source: Any, after: Optional[AfterCallback] = None, encoder_options: Optional[Dict[str, Any]] = None) -> bool:
-        """Атомарно: поставить источник, только если ничего не играет (источник на паузе можно заменить).
-
-        `False` - уже играет, ничего не изменено. Проверка и замена идут под одним замком: два потока не заменят
-        источник друг у друга.
-        """
-        with self._lock:
-            if self.is_playing:
-                return False
-            self.set_source(source, after, encoder_options)
-            return True
 
     def stop(self) -> None:
         self.stop_source()
