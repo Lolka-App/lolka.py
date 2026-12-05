@@ -263,8 +263,7 @@ async def test_pause_sends_nothing_and_resume_goes_on(pair):
     assert listener.events('peerStoppedTalking')
     bot.out_track.resume()
     await _until(lambda: len(listener.packets) >= count + 20)
-    stopped = len(listener.events('peerTalking'))
-    assert stopped >= 2  # talking again after the pause
+    await _until(lambda: len(listener.events('peerTalking')) >= 2, 5)  # talking again after the pause
 
 
 async def test_long_idle_keeps_the_transport_alive(pair):
