@@ -96,7 +96,11 @@ def __getattr__(name: str):
     # MediaStreamError lives in the native voice layer; importing it loads the native core, which must not
     # happen on ``import lolka`` (bots without voice, platforms without the core)
     if name == 'MediaStreamError':
-        from ._lolka_voice.errors import MediaStreamError
+        try:
+            from ._lolka_voice.errors import MediaStreamError
+        except ImportError as exc:
+            # no native core on this platform: hasattr() and getattr(..., default) must keep working
+            raise AttributeError(f'module {__name__!r} has no attribute {name!r}: {exc}') from exc
 
         return MediaStreamError
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

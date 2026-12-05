@@ -35,7 +35,9 @@ import pytest
 import lolka.voice_client as voice_client_module
 from lolka.player import AudioSource, PCMAudio, PCMVolumeTransformer
 
+from . import fakes
 from .fakes import FRAME_BYTES, make_vc, packets, vserveru, wait_for
+import lolka
 
 pytestmark = pytest.mark.asyncio
 
@@ -117,6 +119,23 @@ async def test_imports_without_nacl_davey_aiortc_and_the_native_core():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+async def test_media_stream_error_is_missing_quietly_without_the_native_core(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 1 and name == "_lolka_voice.errors":
+            raise ImportError("no native voice core for test-os")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert not hasattr(lolka, "MediaStreamError")
+    assert getattr(lolka, "MediaStreamError", "default") == "default"
+    with pytest.raises(AttributeError, match="no native voice core"):
+        lolka.MediaStreamError
 
 
 async def test_media_stream_error_is_exported_lazily_by_lolka():
@@ -341,11 +360,65 @@ async def test_voice_server_update_waits_for_endpoint():
 async def test_voice_state_update_without_channel_tears_down():
     vc, _ = make_vc()
     conn = vc._conn
+    after = []
+    vc.play(Tracked(), after=after.append)
+    player = vc._player
     await vc.on_voice_state_update({"session_id": "s", "channel_id": None})
     await wait_for(lambda: not vc.is_connected())
     assert vc.session_id == "s"
     assert conn.closed
-    assert vc._player is None
+    assert vc._player is None and player._closed
+    await wait_for(lambda: after == [None])
+
+
+async def test_release_player_closes_the_native_sender():
+    vc, _ = make_vc()
+    player = vc._player
+    assert not player._closed
+    vc._release_player()
+    assert player._closed and vc._player is None and vc.broadcast is None
+    vc._release_player()  # twice is harmless
+
+
+async def test_subscribing_without_a_session_raises():
+    vc, _ = make_vc()
+    vc._conn = None
+    vc._connected = True
+    radio = lolka.AudioBroadcast()
+    fakes.CREATED.append(radio._get_station())
+    with pytest.raises(voice_client_module.ClientException, match="Not connected"):
+        vc.play(radio)
+    assert radio.voice_clients == [] and vc.broadcast is None
+
+
+async def test_make_conn_builds_a_real_session_with_the_arguments_it_passes():
+    # the contract with the real VoiceSession: constructor arguments and attributes the client uses
+    from lolka import _lolka_voice as lv
+
+    vc, _ = make_vc()
+    vc._lv = lv
+    vc._player.close()
+    vc._player = None
+    session = vc._make_conn("ws://127.0.0.1:1", "tok")
+    try:
+        assert isinstance(session, lv.VoiceSession)
+        assert (session.endpoint, session.token) == ("ws://127.0.0.1:1", "tok")
+        assert session.player is vc._player and not session.receiving
+        for name in ("start", "close", "request_receive", "stats"):
+            assert callable(getattr(session, name))
+        assert set(session.stats()) >= {"packets_sent", "receiving", "consumers", "transport_state"}
+    finally:
+        vc._release_player()
+
+
+async def test_session_signature_has_every_argument_the_client_passes():
+    import inspect
+
+    from lolka import _lolka_voice as lv
+
+    parameters = inspect.signature(lv.VoiceSession.__init__).parameters
+    for name in ("endpoint", "token", "player", "receive", "on_closed", "on_track_ended", "on_track", "request_timeout"):
+        assert name in parameters, name
 
 
 async def test_unavailable_native_core_is_reported_by_the_client(monkeypatch):

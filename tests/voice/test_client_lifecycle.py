@@ -164,21 +164,38 @@ async def test_disconnect_does_not_wait_forever_for_the_null_voice_state():
 
 async def test_ended_remote_track_is_forgotten():
     vc, _ = make_vc()
+    got = []
+    vc.on_receive_track = lambda track, uid, pid: got.append(track)
     source = remote(9, "p")
-    base = source.track()
-    vc._handle_track(base, 9, "p")
+    vc._handle_track(source, 9, "p")
     assert "p" in vc._remote_tracks
-    source._end()  # the participant left: the session ends the views
+    source._end()  # the participant left: the session ends the views and reports the producer
+    vc._conn.on_track_ended("p")
     assert "p" not in vc._remote_tracks
-    assert base.readyState == "ended"
+    assert got[0].readyState == "ended"
 
 
-async def test_forgetting_a_producer_stops_its_track():
+async def test_decoding_runs_only_while_a_view_lives():
     vc, _ = make_vc()
-    base = remote(9, "p").track()
-    vc._handle_track(base, 9, "p")
-    vc._forget_producer("p")
-    assert "p" not in vc._remote_tracks and base.readyState == "ended"
+    source = remote(9, "p")
+    vc._handle_track(source, 9, "p")  # no callback: nobody reads, nothing is decoded
+    assert source.mode == 0
+    views = []
+    vc.on_receive_track = lambda track, uid, pid: views.append(track)
+    assert len(views) == 1 and source.mode == 1
+    views[0].stop()
+    assert source.mode == 0
+    vc.on_receive_track = None
+    assert source.mode == 0 and "p" in vc._remote_tracks
+
+
+async def test_user_id_is_an_int_on_every_delivery():
+    vc, _ = make_vc()
+    seen = []
+    vc.on_receive_track = lambda track, uid, pid: seen.append(uid)
+    vc._handle_track(remote("42", "p1"), "42", "p1")
+    vc.on_receive_track = lambda track, uid, pid: seen.append(uid)
+    assert seen == [42, 42] and all(type(u) is int for u in seen)
 
 
 async def test_dict_payload_with_the_current_channel_does_not_migrate():
@@ -256,9 +273,9 @@ async def test_assigning_on_receive_track_after_connect_turns_receiving_on_and_h
     vc.on_receive_track = lambda track, uid, pid: got.append((uid, pid))
     assert conn.receive_requests == 1
     assert sorted(got) == [(5, "p1"), (6, "p2")]
-    # a second assignment is harmless (idempotent on the connection)
+    # a second assignment is harmless: the session is asked again and hands nothing over twice
     vc.on_receive_track = lambda track, uid, pid: None
-    assert conn.receive_requests == 2
+    assert conn.receive_requests == 2 and sorted(got) == [(5, "p1"), (6, "p2")]
 
 
 async def test_assigning_none_does_not_turn_receiving_on():
@@ -269,7 +286,7 @@ async def test_assigning_none_does_not_turn_receiving_on():
 
 async def test_callback_assigned_after_receiving_was_on_gets_the_known_tracks():
     vc, _ = make_vc()
-    vc._handle_track(remote(9, "known").track(), 9, "known")
+    vc._handle_track(remote(9, "known"), 9, "known")
     got = []
     vc.on_receive_track = lambda track, uid, pid: got.append(pid)
     assert got == ["known"]
@@ -344,7 +361,7 @@ async def test_replaced_callback_gets_the_known_tracks_and_nothing_twice():
     vc, _ = make_vc()
     first, second = [], []
     vc.on_receive_track = lambda track, uid, pid: first.append(pid)
-    vc._handle_track(remote(9, "p1").track(), 9, "p1")
+    vc._handle_track(remote(9, "p1"), 9, "p1")
     assert first == ["p1"]
     vc.on_receive_track = lambda track, uid, pid: second.append(pid)
     assert second == ["p1"]
@@ -354,11 +371,11 @@ async def test_replaced_callback_gets_the_known_tracks_and_nothing_twice():
 
 async def test_assignment_from_another_thread_does_not_deliver_twice():
     vc, _ = make_vc()
-    vc._handle_track(remote(9, "p1").track(), 9, "p1")
+    vc._handle_track(remote(9, "p1"), 9, "p1")
     got = []
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, lambda: setattr(vc, "on_receive_track", lambda t, u, p: got.append(p)))
-    vc._handle_track(remote(10, "p2").track(), 10, "p2")
+    vc._handle_track(remote(10, "p2"), 10, "p2")
     await wait_for(lambda: "p1" in got)
     await asyncio.sleep(0.1)
     assert sorted(got) == ["p1", "p2"]
@@ -374,7 +391,7 @@ async def test_same_bound_method_assigned_twice_does_not_replay():
 
     vc, _ = make_vc()
     cog = Cog()
-    vc._handle_track(remote(9, "p1").track(), 9, "p1")
+    vc._handle_track(remote(9, "p1"), 9, "p1")
     vc.on_receive_track = cog.on_track
     vc.on_receive_track = cog.on_track  # a new bound-method object each time
     assert cog.got == ["p1"]

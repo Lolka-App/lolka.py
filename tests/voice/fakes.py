@@ -32,6 +32,7 @@ class FakeSession:
         self.closed = False
         self.sink = None
         self.receive_requests = 0
+        self.receiving = receive
         #: участники, которые уже в канале: выдаются, когда включают приём
         self.participants: list[RemoteAudio] = []
         FakeSession.instances.append(self)
@@ -46,22 +47,28 @@ class FakeSession:
         return audio
 
     def deliver(self, remote: RemoteAudio) -> None:
-        """Как сессия на новый консьюмер: колбэк `on_track` получает вид звука."""
-        self.on_track(remote.track(), remote.user_id, remote.producer_id)
+        """Как сессия на новый консьюмер: колбэк `on_track` получает источник звука (без вида)."""
+        self.on_track(remote, remote.user_id, remote.producer_id)
 
     def request_receive(self):
         self.receive_requests += 1
+        if self.receiving:
+            return  # as the real session: receiving, once on, stays on and nothing is handed over again
+        self.receiving = True
         for remote in self.participants:
             self.deliver(remote)
 
     def stats(self):
         data = dict(self.player.stats())
-        data.update(receiving=self.receive_requests > 0, consumers=len(self.participants), transport_state="connected")
+        data.update(receiving=self.receiving, consumers=len(self.participants), transport_state="connected")
         return data
 
     async def start(self):
         self.started = True
         self.attach()
+        if self.receiving:
+            for audio in self.participants:
+                self.deliver(audio)
 
     async def close(self):
         self.closed = True

@@ -36,9 +36,9 @@ Homepage = "https://github.com/Lolka-App/lolka.py"
 dependencies = { file = "requirements.txt" }
 
 [project.optional-dependencies]
-# Голос работает из коробки: нативное ядро лежит внутри пакета. Extra нужен только тем, кто читает
-# чужой звук через VoiceClient.on_receive_track (RemoteAudioTrack.recv() отдаёт av.AudioFrame).
-voice = ["av>=14,<20"]
+# Голос работает из коробки (нативное ядро лежит внутри пакета, av - в основных зависимостях).
+# Пустой extra оставлен для обратной совместимости с `lolka.py[voice]`.
+voice = []
 docs = [
     "sphinx==4.4.0",
     "sphinxcontrib_trio==1.1.2",
@@ -68,7 +68,6 @@ test = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-mock",
-    "av>=14,<20",
     "typing-extensions>=4.3,<5",
     "tzdata; sys_platform == 'win32'",
 ]

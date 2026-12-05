@@ -125,8 +125,7 @@ frames from the moment it was handed over and keeps up to half a second of them,
 a loop until ``lolka.MediaStreamError``) or call ``track.stop()`` if you do not need it; a track nobody reads does not
 use memory or CPU beyond that. Every call of the callback gets its own track, so several readers do not take frames
 from each other. Only audio producers are consumed (video is ignored). Participants who were already in the channel
-when you assigned the callback are handed to it right away. ``track.recv()`` needs PyAV (``pip install "lolka.py[voice]"``);
-assigning ``on_receive_track`` without it raises ``RuntimeError`` with that hint.
+when you assigned the callback are handed to it right away.
 
 To keep a bot with many rooms light:
 
@@ -207,13 +206,15 @@ What changed in 0.7.0
 ---------------------
 
 - **aiortc and pymediasoup are not needed any more.** Voice runs on a native core (libdatachannel, libopus and OpenSSL are
-  inside the package), so installing ``lolka.py`` no longer pulls aiortc, pymediasoup, pyOpenSSL or PyAV. PyAV is optional:
-  only ``RemoteAudioTrack.recv()`` returns ``av.AudioFrame`` (``pip install "lolka.py[voice]"``).
+  inside the package), so installing ``lolka.py`` no longer pulls aiortc, pymediasoup or pyOpenSSL. PyAV stays a dependency:
+  ``RemoteAudioTrack.recv()`` returns ``av.AudioFrame``. The ``lolka.py[voice]`` extra is empty and kept for compatibility.
 - **Only UDP.** The voice servers must be reachable over UDP; there are no TCP candidates.
 - **``on_receive_track`` gives a ``RemoteAudioTrack``**, not an aiortc ``MediaStreamTrack``. The methods are the same
   (``kind``, ``id``, ``readyState``, ``await recv()``, ``stop()``, ``on('ended', ...)``); ``recv()`` raises
   ``lolka.MediaStreamError`` (it replaces ``aiortc.mediastreams.MediaStreamError``) when the track is over. You do not
   have to read a track to keep memory flat any more.
+- **``user_id`` in ``on_receive_track`` is always an ``int``.** Before, the first delivery of a track got the raw value
+  from the server and a repeated one an ``int``.
 - **``signal_type`` of ``vc.play()`` is applied** (``'auto'``, ``'voice'``, ``'music'``).
 - **``vc.stats()`` has ``drops``, ``queued_frames`` and ``transport_state``**; the other keys are unchanged.
 - **A broadcast may serve channels of several event loops.**

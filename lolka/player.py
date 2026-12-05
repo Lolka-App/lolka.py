@@ -1068,9 +1068,7 @@ class AudioBroadcast:
                 _log.error('Error while playing audio', exc_info=exc)
 
         station = self._get_station()
-        if station.is_playing:
-            raise ClientException('Already playing audio.')
-        station.set_source(
+        started = station.play_if_idle(
             source,
             _after,
             {
@@ -1082,6 +1080,8 @@ class AudioBroadcast:
                 'signal_type': signal_type,
             },
         )
+        if not started:
+            raise ClientException('Already playing audio.')
 
     def stop(self) -> None:
         """Stops the current source in all channels. Its ``after`` callback is called.

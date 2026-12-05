@@ -477,6 +477,18 @@ class FeedPlayer(_SourcePlayer):
             self._auto_paused = False
             self._evaluate_locked(self.feed.stats()["playable"])
 
+    def play_if_idle(self, source: Any, after: Optional[AfterCallback] = None, encoder_options: Optional[Dict[str, Any]] = None) -> bool:
+        """Атомарно: поставить источник, только если ничего не играет (источник на паузе можно заменить).
+
+        `False` - уже играет, ничего не изменено. Проверка и замена идут под одним замком: два потока не заменят
+        источник друг у друга.
+        """
+        with self._lock:
+            if self.is_playing:
+                return False
+            self.set_source(source, after, encoder_options)
+            return True
+
     def stop(self) -> None:
         self.stop_source()
 

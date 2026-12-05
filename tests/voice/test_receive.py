@@ -45,7 +45,7 @@ async def test_every_delivery_gets_its_own_view_of_the_track():
     source = remote(7, "p1")
     got = []
     vc.on_receive_track = lambda track, uid, pid: got.append((track, uid, pid))
-    vc._conn.on_track(source.track(), source.user_id, source.producer_id)
+    vc._conn.on_track(source, source.user_id, source.producer_id)
     vc.on_receive_track = lambda track, uid, pid: got.append((track, uid, pid))
     first, second = got[0][0], got[1][0]
     assert first is not second
@@ -66,7 +66,7 @@ async def test_recv_returns_an_av_frame_and_the_end_raises_media_stream_error():
     source = remote(1, "p1")
     got = []
     vc.on_receive_track = lambda track, uid, pid: got.append(track)
-    vc._conn.on_track(source.track(), 1, "p1")
+    vc._conn.on_track(source, 1, "p1")
     track = got[0]
     assert track.kind == "audio" and track.id == "p1" and track.readyState == "live"
     source._push(1920, pcm(1, 1000))
@@ -91,7 +91,7 @@ async def test_coroutine_callback_is_awaited_and_user_id_is_an_int():
 
     vc.on_receive_track = callback
     source = remote("42", "p1")
-    vc._conn.on_track(source.track(), source.user_id, source.producer_id)
+    vc._conn.on_track(source, source.user_id, source.producer_id)
     await wait_for(lambda: seen == [(42, "p1")])
 
 
@@ -100,21 +100,10 @@ async def test_ended_producer_is_forgotten_and_a_new_track_is_delivered_again():
     got = []
     vc.on_receive_track = lambda track, uid, pid: got.append(track)
     first = remote(1, "p1")
-    vc._conn.on_track(first.track(), 1, "p1")
+    vc._conn.on_track(first, 1, "p1")
     first._end()
+    vc._conn.on_track_ended("p1")
     assert "p1" not in vc._remote_tracks and got[0].readyState == "ended"
     second = remote(1, "p1")
-    vc._conn.on_track(second.track(), 1, "p1")
+    vc._conn.on_track(second, 1, "p1")
     assert len(got) == 2 and got[1].readyState == "live"
-
-
-async def test_receiving_without_pyav_is_refused_with_a_hint(monkeypatch):
-    import importlib.util
-
-    vc, _ = make_vc()
-    real = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "av" else real(name, *a))
-    with pytest.raises(RuntimeError, match=r"lolka.py\[voice\]"):
-        vc.on_receive_track = lambda *a: None
-    assert vc.on_receive_track is None
-    vc.on_receive_track = None

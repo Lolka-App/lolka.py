@@ -13,7 +13,7 @@
 - копирует Python-слой из `<checkout>/python/lolka_voice` в `lolka/_lolka_voice/` (прежнее содержимое каталога удаляется);
 - кладёт бинари всех платформ в `lolka/_lolka_voice/_native/`;
 - проверяет каждый бинарь (`check_binary`: экспорты, пути сборочной машины, OPENSSLDIR) и требует бинари всех платформ;
-- пишет `MANIFEST.json` с версией и sha256 каждого файла.
+- пишет `MANIFEST.json` с версией, `source_commit` (HEAD checkout lolka-voice; при неотправленных правках отказ, `--allow-dirty` только для отладки) и sha256 каждого файла.
 
 После неё: `python -m pytest tests/voice`, затем коммит всего каталога `lolka/_lolka_voice`.
 
@@ -26,9 +26,11 @@
 
 Так вложенный набор неполный: коммитить его нельзя, итоговый набор приходит из CI `lolka-voice`.
 
+Набор бинарей в ветке сейчас временный (macos-arm64 и linux-aarch64, собраны локально). `linux-aarch64/_core.abi3.so` собран на Debian trixie и требует GLIBC_2.38: на старых дистрибутивах он не загрузится. Его и остальные платформы заменит сборка из CI N2 (manylinux_2_28 и musllinux).
+
 ### Проверки
 
-- `python -m pytest tests/voice` - тесты голоса на настоящем ядре (фейковые сессия и шлюз); нужны `aiohttp`, `av`, `pytest`, `pytest-asyncio`.
+- `python -m pytest tests/voice` - тесты голоса (в том числе `test_vendored_core.py`: файлы совпадают с манифестом; с `LOLKA_RELEASE_CHECK=1`, как в release.yml, требуется полный набор из 7 платформ и трёх тегов) на настоящем ядре (фейковые сессия и шлюз); нужны `aiohttp`, `av`, `pytest`, `pytest-asyncio`.
 - `tools/e2e-docker.sh node|rust` - e2e против изолированного SFU в контейнере (`PYTHON` - интерпретатор с установленной lolka.py и `numpy`); `LOLKA_E2E_IDLE_SECONDS=300` для полной проверки простоя.
 - `tools/bench-docker.sh node|rust -n 100` - замер 100 комнат в одном процессе при `--cpus 2` (нужно колесо lolka.py и образ `lv-linux`).
 - Колесо: `uv build --wheel .` даёт `lolka_py-<версия>-py3-none-any.whl`; проверка - установка в чистый venv и `python -I -c "import lolka; from lolka import _lolka_voice"` вне каталога репозитория.

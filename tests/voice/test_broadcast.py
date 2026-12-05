@@ -659,3 +659,29 @@ async def test_digital_silence_in_the_middle_is_skipped_per_room(rooms):
     # the silence is not sent: fewer packets than frames, but the timestamps still jump over it
     assert len(room.real()) < 40
     assert room.vc.stats()["silent_skipped"] > 0
+
+
+async def test_concurrent_play_starts_only_one_source():
+    radio = lolka.AudioBroadcast(no_subscriber="play")
+    fakes.CREATED.append(radio._get_station())
+    barrier = threading.Barrier(8)
+    outcomes = []
+    sources = [CountingSource(1000) for _ in range(8)]
+
+    def attempt(source):
+        barrier.wait()
+        try:
+            radio.play(source)
+            outcomes.append("started")
+        except ClientException:
+            outcomes.append("busy")
+
+    threads = [threading.Thread(target=attempt, args=(source,)) for source in sources]
+    for thread in threads:
+        thread.start()
+    await asyncio.get_running_loop().run_in_executor(None, lambda: [t.join() for t in threads])
+    assert outcomes.count("started") == 1 and outcomes.count("busy") == 7
+    winner = next(s for s in sources if s is radio.source)
+    await asyncio.sleep(0.1)
+    assert radio.source is winner and not any(s.cleaned for s in sources if s is not winner)
+    radio.stop()

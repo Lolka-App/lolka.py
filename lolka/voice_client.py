@@ -25,7 +25,6 @@ DEALINGS IN THE SOFTWARE.
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import inspect
 import logging
 from typing import Any, Callable, List, Optional, Tuple, TYPE_CHECKING, Union
@@ -225,7 +224,6 @@ class VoiceClient(VoiceProtocol):
         calls ``cb`` when it is over. Every call of the callback gets its own track. The track
         only delivers frames from the moment it was handed over and keeps up to half a second
         of them, so read it or call ``track.stop()`` when you are not interested in it.
-        Reading frames needs `PyAV <https://pyav.org>`_ (``pip install "lolka.py[voice]"``).
         Assigning a callback turns receiving on; participants already in the channel are
         handed over right away.
     """
@@ -280,7 +278,7 @@ class VoiceClient(VoiceProtocol):
 
         self._on_receive_track: Optional[Callable[[Any, Any, Any], Any]] = None
 
-        # producer_id -> (the track of the session, user_id); the callback gets ``track.view()`` of it
+        # producer_id -> (the audio source of the session, user_id); the callback gets ``source.track()`` on every delivery
         self._remote_tracks: dict[str, tuple[Any, Any]] = {}
         # producer_id -> the callback the track was handed to (no double delivery, A -> B replays)
         self._delivered_to: dict[str, Any] = {}
@@ -295,8 +293,6 @@ class VoiceClient(VoiceProtocol):
 
     @on_receive_track.setter
     def on_receive_track(self, callback: Optional[Callable[[Any, Any, Any], Any]]) -> None:
-        if callback is not None and importlib.util.find_spec('av') is None:
-            raise RuntimeError('reading received audio needs PyAV: pip install "lolka.py[voice]"')
         self._on_receive_track = callback
         if callback is None:
             return
@@ -320,9 +316,9 @@ class VoiceClient(VoiceProtocol):
         cb = self._on_receive_track
         if cb is not None:
             # tracks consumed while there was no callback, or while another one was assigned
-            for producer_id, (track, uid) in list(self._remote_tracks.items()):
+            for producer_id, (source, uid) in list(self._remote_tracks.items()):
                 if self._delivered_to.get(producer_id) != cb:
-                    self._deliver(cb, track.view(), uid, producer_id)
+                    self._deliver(cb, source.track(), uid, producer_id)
         conn = self._conn
         if conn is not None:
             conn.request_receive()
@@ -583,17 +579,16 @@ class VoiceClient(VoiceProtocol):
             self._moved.set()
             self._spawn(self._migrate(), name='voice-migrate')
 
-    def _handle_track(self, track: Any, user_id: Any, producer_id: Any) -> None:
+    def _handle_track(self, source: Any, user_id: Any, producer_id: Any) -> None:
         uid = _to_int(user_id)
         self._forget_producer(producer_id)
-        # the track of the session stays here as the source of independent views: the callback gets its own
-        # ``track.view()`` on every delivery, a view that nobody reads keeps only the latest half second
-        self._remote_tracks[producer_id] = (track, uid)
-        track.on('ended', lambda: self._forget_track(producer_id, track))
+        # ``source`` is the audio of the participant without any view: nothing is decoded until the callback gets a
+        # view (``source.track()``), and every delivery gets its own one
+        self._remote_tracks[producer_id] = (source, uid)
 
         cb = self._on_receive_track
         if cb is not None:
-            self._deliver(cb, track.view(), uid, producer_id)
+            self._deliver(cb, source.track(), uid, producer_id)
 
     def _deliver(self, cb: Callable[..., Any], track: Any, user_id: Any, producer_id: Any) -> None:
         self._delivered_to[producer_id] = cb
@@ -601,24 +596,14 @@ class VoiceClient(VoiceProtocol):
         if inspect.isawaitable(result):
             self._spawn(result, name=f'voice-on-receive-track: {producer_id}')
 
-    def _forget_track(self, producer_id: str, track: Any) -> None:
-        entry = self._remote_tracks.get(producer_id)
-        if entry is not None and entry[0] is track:
-            self._forget_producer(producer_id)
-
     def _forget_producer(self, producer_id: str) -> None:
-        """The participant's track is gone: stop everything attached to it."""
+        """The participant's track is gone: forget it (the session ends the views that the callbacks hold)."""
         self._delivered_to.pop(producer_id, None)
-        entry = self._remote_tracks.pop(producer_id, None)
-        if entry is not None:
-            entry[0].stop()
+        self._remote_tracks.pop(producer_id, None)
 
     def _drop_remote_tracks(self) -> None:
-        tracks = [entry[0] for entry in self._remote_tracks.values()]
         self._remote_tracks.clear()
         self._delivered_to.clear()
-        for track in tracks:
-            track.stop()
 
     def wait_until_connected(self, timeout: Optional[float] = 30.0) -> bool:
         return self._connected

@@ -20,15 +20,10 @@ jobs:
 
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: python -m pip install -e ".[voice]" pytest pytest-asyncio
-      - name: the native core is vendored for every platform
-        run: |
-          python - <<'PY'
-          import json
-          platforms = set(json.load(open('lolka/_lolka_voice/MANIFEST.json'))['platforms'])
-          expected = {'linux-x86_64', 'linux-aarch64', 'linux-x86_64-musl', 'linux-aarch64-musl', 'macos-arm64', 'macos-x86_64', 'windows-x86_64'}
-          assert platforms == expected, f'missing: {sorted(expected - platforms)}'
-          PY
-      - run: python -m pytest tests/voice -v
+      - name: tests (the vendored core must be complete)
+        run: python -m pytest tests/voice -v
+        env:
+          LOLKA_RELEASE_CHECK: '1'
 
   build:
     needs: test
@@ -42,6 +37,15 @@ jobs:
 
       - run: python -m pip install --upgrade build
       - run: python -m build
+      - name: the files of dist fit into the PyPI limit
+        run: |
+          ls -l dist
+          python - <<'PY'
+          import glob, os
+          for path in glob.glob('dist/*'):
+              size = os.path.getsize(path) / 2**20
+              assert size <= 95, f'{path} is {size:.1f} MB, over 95 MB'
+          PY
 
       - uses: actions/upload-artifact@v4
         with:

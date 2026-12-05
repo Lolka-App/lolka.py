@@ -298,7 +298,6 @@ class RecvSession:
         on_track_ended: Optional[Callable[[str], Any]] = None,
         on_error: Optional[Callable[[BaseException], Any]] = None,
         max_closed_sections: int = DEFAULT_MAX_CLOSED_SECTIONS,
-        initial_mode: int = _core.MODE_NONE,
     ) -> None:
         self._request = request
         self._opus = opus
@@ -308,7 +307,6 @@ class RecvSession:
         self._on_track_ended = on_track_ended
         self._on_error = on_error or (lambda error: None)
         self._max_closed = max_closed_sections
-        self._initial_mode = initial_mode
         self._consumers: Dict[str, RemoteAudio] = {}
         self._by_consumer_id: Dict[str, RemoteAudio] = {}
         self._by_ssrc: Dict[int, RemoteAudio] = {}
@@ -416,8 +414,7 @@ class RecvSession:
         ssrc = params["rtpParameters"]["encodings"][0]["ssrc"]
         track = RemoteAudio(user_id if user_id is None else str(user_id), producer_id, params["id"], ssrc, entry["peer_id"])
         track._set_mode = self._set_mode
-        mode = self._initial_mode
-        track.mode = mode
+        mode = track.mode  # NONE: декодирование включает первый вид или подписка
         try:
             await transport.add_consumer(params, self._request, mode)
         except Exception as error:

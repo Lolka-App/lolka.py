@@ -1,6 +1,6 @@
 """Сессия голоса с одним голосовым сервером: сигналинг, send-транспорт, produce, приём.
 
-Контракт для VoiceClient (lolka.py, pylolka): `start()`, `close()`, `request_receive()`, `stats()`,
+Контракт для VoiceClient (lolka.py, pylolka): `on_track(remote, user_id, producer_id)` получает `RemoteAudio` (источник, не вид; `remote.track()` даёт новый вид, `remote.subscribe_pcm(write)` - подписку); `start()`, `close()`, `request_receive()`, `stats()`,
 `on_closed(reason)`, `on_track_ended(producer_id)`, `endpoint`, `token`, `receiving`, `consumers`.
 `on_closed` вызывается, когда сессия закончилась не по инициативе владельца: `"kicked"` (сервер выкинул пира
 из комнаты, например при переезде в другой канал) или `"disconnected"` (оборвался сигналинг).
@@ -21,7 +21,7 @@ from . import _core
 from .lifecycle import init
 from .caps import opus_from_caps, produce_rtp_parameters
 from .player import Player
-from .receive import DEFAULT_MAX_CLOSED_SECTIONS, Receiver, RecvSession, RemoteAudio, RemoteAudioTrack
+from .receive import DEFAULT_MAX_CLOSED_SECTIONS, Receiver, RecvSession, RemoteAudio
 from .signaling import Signaling
 from .transport import SendTransport
 
@@ -41,7 +41,7 @@ class VoiceSession:
         receive: bool = False,
         on_closed: Optional[Callable[[str], Any]] = None,
         on_track_ended: Optional[Callable[[str], Any]] = None,
-        on_track: Optional[Callable[[RemoteAudioTrack, Any, str], Any]] = None,
+        on_track: Optional[Callable[[RemoteAudio, Any, str], Any]] = None,
         request_timeout: float = 15.0,
     ) -> None:
         init()
@@ -202,7 +202,6 @@ class VoiceSession:
                 on_track_ended=self._track_ended,
                 on_error=self._recv_error,
                 max_closed_sections=self.recv_rebuild_threshold,
-                initial_mode=_core.MODE_PCM if self._on_track is not None else _core.MODE_NONE,
             )
             self._recv = session
             try:
@@ -235,7 +234,8 @@ class VoiceSession:
     def _deliver_track(self, remote: RemoteAudio) -> None:
         if self._on_track is None:
             return
-        self._on_track(remote.track(), remote.user_id, remote.producer_id)
+        # источник без вида: декодирование включается, пока жив хотя бы один вид (`remote.track()`) или подписка PCM
+        self._on_track(remote, remote.user_id, remote.producer_id)
 
     def _track_ended(self, producer_id: str) -> None:
         if self._on_track_ended is not None:
