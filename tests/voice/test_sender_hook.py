@@ -205,3 +205,43 @@ async def test_hook_returns_encoded_frame_with_negative_dbov_and_raises_on_ended
     track.end()
     with pytest.raises(MediaStreamError):
         await sender._next_encoded_frame(None, track)
+
+
+async def test_two_senders_on_one_broadcast_share_payload_with_independent_rtp_state():
+    import lolka
+    from types import SimpleNamespace
+
+    loop = asyncio.get_running_loop()
+    radio = lolka.AudioBroadcast()
+    tracks = [_voice_impl.SourceAudioTrack(), _voice_impl.SourceAudioTrack()]
+    loopbacks = [Loopback(track) for track in tracks]
+    for track in tracks:
+        track.subscribe(radio._get_station(), SimpleNamespace(loop=loop), None)
+    try:
+        for lb in loopbacks:
+            await lb.start()
+        packets = _opus_packets(40)
+        silent = b'\xf8\xff\xfe'
+        radio.play(OpusSource(packets[:10] + [silent] + packets[10:]))
+        for lb in loopbacks:
+            await lb.wait_packets(40)
+        first, second = ([p for p in lb.packets if p.payload != silent][:30] for lb in loopbacks)
+        # the same bytes in both rooms (the beginning may differ by the frames of the warm-up of one of them)
+        offset = next(i for i, p in enumerate(second) if p.payload == first[0].payload)
+        assert [p.payload for p in first[: 30 - offset]] == [p.payload for p in second[offset:]]
+        assert loopbacks[0].packets[0].ssrc != loopbacks[1].packets[0].ssrc
+        seqs = [[p.sequence_number for p in lb.packets[:30]] for lb in loopbacks]
+        for numbers in seqs:
+            assert all((b - a) & 0xFFFF == 1 for a, b in zip(numbers, numbers[1:]))
+        assert seqs[0][0] != seqs[1][0] or loopbacks[0].packets[0].timestamp != loopbacks[1].packets[0].timestamp
+        for lb in loopbacks:
+            levels = [p.extensions.audio_level for p in lb.packets[:30]]
+            assert all(level is not None for level in levels)
+            assert {level[1] for level in levels if level[1] != 127} == {30}
+            assert any(level[1] == 127 for level in levels)
+    finally:
+        radio.stop()
+        for track in tracks:
+            track.stop_source()
+        for lb in loopbacks:
+            await lb.close()

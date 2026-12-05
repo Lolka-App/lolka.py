@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from .voice_client import VoiceClient
+    from ._voice_broadcast import Station
 
 
 AT = TypeVar('AT', bound='AudioSource')
@@ -63,6 +64,7 @@ __all__ = (
     'FFmpegPCMAudio',
     'FFmpegOpusAudio',
     'PCMVolumeTransformer',
+    'AudioBroadcast',
 )
 
 CREATE_NO_WINDOW: int
@@ -927,3 +929,224 @@ class AudioPlayer(threading.Thread):
         except Exception:
             # Any possible error (probably a socket error) is so inconsequential it's not even worth logging
             pass
+
+
+class AudioBroadcast:
+    """One audio stream played in many voice channels at once.
+
+    The source is read and encoded only once, however many channels play it. Use it
+    when a bot plays the same thing in several channels (a radio, a music bot):
+
+    .. code-block:: python3
+
+        radio = lolka.AudioBroadcast(no_subscriber='play')
+        radio.play(lolka.FFmpegOpusAudio(url), after=on_track_end)
+
+        vc = await channel.connect()
+        vc.play(radio, after=on_leave)   # the channel plays the broadcast from the current place
+        vc.pause(); vc.resume()          # only this channel
+        vc.stop()                        # takes only this channel out of the broadcast
+
+        radio.pause(); radio.resume(); radio.stop()   # in all channels at once
+
+    The methods mirror :class:`VoiceClient`: :meth:`play`, :meth:`stop`, :meth:`pause`,
+    :meth:`resume`, :meth:`is_playing`, :meth:`is_paused` and :attr:`source`. They may be called from any
+    thread, including from ``after``.
+
+    Every channel plays the broadcast from the place it is at right now: a channel that joins in
+    the middle of a track hears it from there, and a channel that was paused with :meth:`VoiceClient.pause`
+    continues from the current place after :meth:`VoiceClient.resume`. A channel that cannot keep up
+    skips ahead, the others are not affected. When a track ends, the channels stay subscribed:
+    the next :meth:`play` goes to all of them.
+
+    A broadcast lives inside one process and one event loop: it belongs to the loop of the first
+    :class:`VoiceClient` that plays it. Volume and encoder settings are shared by all channels.
+
+    Parameters
+    -----------
+    source: Optional[:class:`AudioSource`]
+        If given, it is started right away, as ``play(source, after=after)`` would do.
+    after: Optional[Callable[[Optional[:class:`Exception`]], Any]]
+        The ``after`` for ``source``.
+    no_subscriber: :class:`str`
+        What to do while no channel is listening: ``'pause'`` (the default) pauses the broadcast
+        until a channel starts listening, so a queue of files does not move on while nobody hears it;
+        ``'play'`` keeps reading the source, so a channel that joins hears the live stream and not what
+        was read half an hour ago.
+
+    Raises
+    -------
+    ValueError
+        ``no_subscriber`` is neither ``'pause'`` nor ``'play'``.
+    """
+
+    def __init__(
+        self,
+        source: Optional[AudioSource] = None,
+        *,
+        after: Optional[Callable[[Optional[Exception]], Any]] = None,
+        no_subscriber: str = 'pause',
+    ) -> None:
+        if no_subscriber not in ('pause', 'play'):
+            raise ValueError(f"no_subscriber must be 'pause' or 'play', not {no_subscriber!r}")
+        self._no_subscriber: str = no_subscriber
+        self._station: Optional[Station] = None
+        self._station_lock = threading.Lock()
+        if source is not None:
+            self.play(source, after=after)
+
+    def _get_station(self) -> Station:
+        with self._station_lock:
+            if self._station is None:
+                try:
+                    from . import _voice_broadcast
+                except ImportError as exc:
+                    raise RuntimeError('voice requires the WebRTC voice dependencies: reinstall "lolka.py"') from exc
+                self._station = _voice_broadcast.Station(self, self._no_subscriber)
+            return self._station
+
+    @property
+    def no_subscriber(self) -> str:
+        """:class:`str`: What the broadcast does while no channel is listening, ``'pause'`` or ``'play'``."""
+        return self._no_subscriber
+
+    def play(
+        self,
+        source: AudioSource,
+        *,
+        after: Optional[Callable[[Optional[Exception]], Any]] = None,
+        application: str = 'audio',
+        bitrate: int = 128,
+        fec: bool = True,
+        expected_packet_loss: float = 0.15,
+        bandwidth: str = 'full',
+        signal_type: str = 'auto',
+    ) -> None:
+        """Plays an :class:`AudioSource` in all channels of the broadcast.
+
+        It works like :meth:`VoiceClient.play`: ``after`` is called once, after the source has been
+        exhausted, stopped or an error occurred, in a separate thread, *after* ``source.cleanup()``.
+        It may call :meth:`play` again to start the next track. The encoder parameters apply to
+        PCM based sources, which are encoded to Opus once for all channels (``signal_type`` is accepted
+        for compatibility and not used).
+
+        Parameters
+        -----------
+        source: :class:`AudioSource`
+            The audio source we're reading from.
+        after: Callable[[Optional[:class:`Exception`]], Any]
+            The finalizer that is called after the stream is exhausted.
+
+        Raises
+        -------
+        ClientException
+            Already playing audio.
+        TypeError
+            Source is not a :class:`AudioSource` or after is not a callable.
+        """
+        if not isinstance(source, AudioSource):
+            raise TypeError(f'source must be an AudioSource not {source.__class__.__name__}')
+        if after is not None and not callable(after):
+            raise TypeError(f'after must be a callable not {after.__class__.__name__}')
+
+        def _after(exc: Optional[Exception]) -> None:
+            if after is not None:
+                after(exc)
+            elif exc is not None:
+                _log.error('Error while playing audio', exc_info=exc)
+
+        self._get_station().play(
+            source,
+            _after,
+            {
+                'application': application,
+                'bitrate': bitrate,
+                'fec': fec,
+                'expected_packet_loss': expected_packet_loss,
+                'bandwidth': bandwidth,
+            },
+        )
+
+    def stop(self) -> None:
+        """Stops the current source in all channels. Its ``after`` callback is called.
+
+        The channels stay subscribed, so the next :meth:`play` goes to all of them.
+        """
+        station = self._station
+        if station is not None:
+            station.stop()
+
+    def pause(self) -> None:
+        """Pauses the broadcast in all channels at once. Use :meth:`VoiceClient.pause` to pause one channel."""
+        station = self._station
+        if station is not None:
+            station.pause()
+
+    def resume(self) -> None:
+        """Resumes the broadcast from the place it was paused at."""
+        station = self._station
+        if station is not None:
+            station.resume()
+
+    def is_playing(self) -> bool:
+        """Indicates if there is a source and the broadcast is not paused.
+
+        A broadcast that waits for the first listener (``no_subscriber='pause'``) still counts as playing.
+        """
+        station = self._station
+        return station is not None and station.is_playing()
+
+    def is_paused(self) -> bool:
+        """Indicates if the broadcast has a source, but it is paused with :meth:`pause`."""
+        station = self._station
+        return station is not None and station.is_paused()
+
+    @property
+    def source(self) -> Optional[AudioSource]:
+        """Optional[:class:`AudioSource`]: The audio source being played, if playing.
+
+        This property can also be used to change the audio source currently being played, like
+        :attr:`VoiceClient.source`: the previous source is *not* cleaned up (the new one usually wraps it,
+        e.g. ``radio.source = PCMVolumeTransformer(radio.source)``); the ``after`` callback, the paused state
+        and the subscribed channels are kept.
+        """
+        station = self._station
+        return station.source if station is not None else None
+
+    @source.setter
+    def source(self, value: AudioSource) -> None:
+        if not isinstance(value, AudioSource):
+            raise TypeError(f'expected AudioSource not {value.__class__.__name__}.')
+        station = self._station
+        if station is None or station.source is None:
+            raise ValueError('Not playing anything.')
+        station.replace_source(value)
+
+    @property
+    def voice_clients(self) -> list[VoiceClient]:
+        """List[:class:`VoiceClient`]: The voice clients (channels) subscribed to the broadcast."""
+        station = self._station
+        return station.voice_clients if station is not None else []
+
+    def stats(self) -> dict:
+        """Counters of the broadcast.
+
+        Returns
+        --------
+        :class:`dict`
+            ``status`` (``'idle'``, ``'buffering'``, ``'playing'``, ``'paused'`` or ``'autopaused'``),
+            ``subscribers``, ``active_subscribers`` (channels that are playing it now),
+            ``frames_published``, ``underruns``, ``resyncs`` and ``queued_frames``.
+        """
+        station = self._station
+        if station is None:
+            return {
+                'status': 'idle',
+                'subscribers': 0,
+                'active_subscribers': 0,
+                'frames_published': 0,
+                'underruns': 0,
+                'resyncs': 0,
+                'queued_frames': 0,
+            }
+        return station.stats()

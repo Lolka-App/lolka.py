@@ -277,3 +277,91 @@ async def test_long_idle_keeps_the_transport_alive(pair):
     assert bot.send_transport.connectionState in ('connected', 'completed')
     bot.out_track.set_source(OpusSource(_opus_packets(30)))
     await _until(lambda: len(listener.packets) >= 20)
+
+
+def _indexed_packets(count):
+    # CELT FB 20 ms stereo (TOC 0xFC), the index of the packet is in the payload
+    return [bytes([0xFC, i >> 8, i & 255]) + b'\x07' * 40 for i in range(count)]
+
+
+@pytest_asyncio.fixture
+async def two_rooms(sfu):
+    from types import SimpleNamespace
+
+    import lolka
+
+    bots = [Probe(sfu, 't.1.a'), Probe(sfu, 't.2.b')]
+    listeners = [Probe(sfu, 't.3.a', receive=True), Probe(sfu, 't.4.b', receive=True)]
+    for listener in listeners:
+        listener._on_receive_track = listener.capture
+    for conn in bots + listeners:
+        await conn.start()
+    for conn in bots:
+        await _until(lambda: conn.send_transport.connectionState == 'connected', 15)
+    for conn in listeners:
+        await _until(lambda: conn.recv_transport.connectionState == 'connected', 15)
+    radio = lolka.AudioBroadcast()
+    owner = SimpleNamespace(loop=asyncio.get_running_loop())
+    for bot in bots:
+        bot.out_track.subscribe(radio._get_station(), owner, None)
+    yield radio, bots, listeners
+    radio.stop()
+    for conn in bots + listeners:
+        await conn.close()
+
+
+def _payloads(listener):
+    return [p.payload for _, p in listener.packets if p.payload != b'\xf8\xff\xfe']
+
+
+async def test_broadcast_two_rooms(two_rooms):
+    radio, bots, listeners = two_rooms
+    a, b = listeners
+    for listener in listeners:
+        params = listener.consume_results[0]['rtpParameters']['codecs'][0]['parameters']
+        assert params.get('sprop-stereo') == 1
+
+    ended = []
+    packets = _indexed_packets(600)
+    radio.play(OpusSource(packets), after=ended.append)
+    await _until(lambda: len(a.packets) >= 50 and len(b.packets) >= 50)
+    started = time.monotonic()
+    counts = [len(a.packets), len(b.packets)]
+    await asyncio.sleep(2.0)
+    elapsed = time.monotonic() - started
+    for listener, count in zip(listeners, counts):
+        rate = (len(listener.packets) - count) / elapsed
+        assert 46 <= rate <= 54, rate
+    # the same payload in both rooms: the rooms may start at different packets, the common ones are equal
+    by_index = [{(p[1] << 8) | p[2]: p for p in _payloads(listener)} for listener in listeners]
+    common = set(by_index[0]) & set(by_index[1])
+    assert len(common) >= 80
+    assert all(by_index[0][i] == by_index[1][i] for i in common)
+    assert listeners[0].events('peerTalking') and listeners[1].events('peerTalking')
+
+    # one room leaves: the other goes on
+    bots[0].out_track.leave_broadcast()
+    await asyncio.sleep(0.4)
+    frozen = len(a.packets)
+    before = len(b.packets)
+    await asyncio.sleep(1.0)
+    assert len(a.packets) == frozen
+    assert len(b.packets) - before >= 40
+    assert ended == []
+
+
+async def test_broadcast_end_of_source_silences_both_rooms(two_rooms):
+    radio, bots, listeners = two_rooms
+    ended = []
+    radio.play(OpusSource(_indexed_packets(60)), after=ended.append)
+    await _until(lambda: all(len(listener.packets) >= 30 for listener in listeners))
+    await _until(lambda: ended == [None], 10)
+    await asyncio.sleep(0.5)
+    counts = [len(listener.packets) for listener in listeners]
+    await asyncio.sleep(1.0)
+    assert [len(listener.packets) for listener in listeners] == counts
+    for listener in listeners:
+        assert listener.events('peerStoppedTalking')
+    # the subscription is kept: the next track goes to both rooms
+    radio.play(OpusSource(_indexed_packets(60)))
+    await _until(lambda: all(len(listener.packets) >= counts[i] + 30 for i, listener in enumerate(listeners)))

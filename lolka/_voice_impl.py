@@ -117,6 +117,37 @@ class _EncoderSlot:
         return encoder.flush() if encoder is not None else []
 
 
+def dispatch_after(pb: '_Playback', error: Optional[Exception]) -> None:
+    """Вызвать ``after`` источника в отдельном потоке, когда его читатель вышел (cleanup уже сделан)."""
+    after = pb.after
+    if after is None:
+        return
+
+    def run() -> None:
+        # after видит уже освобождённый источник (cleanup идёт в потоке-читателе)
+        pb.exited.wait(AFTER_JOIN_TIMEOUT)
+        try:
+            after(error)
+        except Exception:
+            _log.exception('ошибка в after-callback')
+
+    threading.Thread(target=run, name='lolka-voice-after', daemon=True).start()
+
+
+def dispatch_leave(after: Optional[Callable[[Optional[Exception]], Any]]) -> None:
+    """Вызвать ``after`` канала (он покинул трансляцию) в отдельном потоке: читателя ждать нечего."""
+    if after is None:
+        return
+
+    def run() -> None:
+        try:
+            after(None)
+        except Exception:
+            _log.exception('ошибка в after-callback')
+
+    threading.Thread(target=run, name='lolka-voice-after', daemon=True).start()
+
+
 class _Playback:
     """Один проигрываемый источник и поток, который его читает.
 
@@ -274,6 +305,11 @@ class SourceAudioTrack(MediaStreamTrack):
         self._silent_run = 0
         # сколько тихих кадров ещё надо отправить после нетихого, когда источник замолчал
         self._tail_left = 0
+        # подписка на трансляцию (AudioBroadcast), см. subscribe()
+        self._tap: Optional[Any] = None
+        # сколько вызовов next_frame() сейчас внутри и на каком тике пейсера был последний
+        self._pulling = 0
+        self._last_pull_tick = -100
         self.packets_sent = 0
         self.bytes_sent = 0
         self.underruns = 0
@@ -302,6 +338,7 @@ class SourceAudioTrack(MediaStreamTrack):
         ``encoder_options`` – параметры кодирования PCM-источника (``application``,
         ``bitrate``, ``fec``, ``expected_packet_loss``, ``bandwidth``); Opus-источнику они не нужны.
         """
+        self.leave_broadcast()
         slot = _EncoderSlot(EncoderOptions.from_dict(encoder_options))
         with self._lock:
             old = self._playback
@@ -325,6 +362,8 @@ class SourceAudioTrack(MediaStreamTrack):
         последнего ``read()``.
         """
         with self._lock:
+            if self._tap is not None:
+                raise ValueError('the client plays a broadcast, change AudioBroadcast.source')
             old = self._playback
             if old is None:
                 raise ValueError('the client is not playing anything')
@@ -334,24 +373,89 @@ class SourceAudioTrack(MediaStreamTrack):
 
     @property
     def source(self) -> Optional[AudioSource]:
+        tap = self._tap
+        if tap is not None:
+            return tap.station.source
         pb = self._playback
         return pb.source if pb is not None else None
 
     @property
     def is_playing(self) -> bool:
+        tap = self._tap
+        if tap is not None:
+            return tap.station.is_playing() and not self._paused
         return self._playback is not None and not self._paused
 
     @property
     def is_paused(self) -> bool:
+        tap = self._tap
+        if tap is not None:
+            return self._paused or tap.station.is_paused()
         return self._playback is not None and self._paused
 
     @property
     def played_frames(self) -> int:
         """Number of 20 ms frames of the current source taken from it (silence that is not sent included)."""
+        tap = self._tap
+        if tap is not None:
+            return tap.station.played_frames
         return self._played_samples // SAMPLES_PER_FRAME
 
+    @property
+    def broadcast(self) -> Optional[Any]:
+        """The :class:`AudioBroadcast` this track is subscribed to, if any."""
+        tap = self._tap
+        return tap.station.owner if tap is not None else None
+
+    @property
+    def sending(self) -> bool:
+        """Whether the sender of the room is pulling frames right now (the transport is up)."""
+        if self._pulling > 0:
+            return True
+        loop = self._loop
+        if loop is None:
+            return False
+        return get_pacer(loop).fired - self._last_pull_tick <= 2
+
+    def subscribe(self, station: Any, owner: Any, after: Optional[Callable[[Optional[Exception]], Any]]) -> None:
+        """Play the broadcast of ``station`` instead of the current source or broadcast.
+
+        The previous solo source (with its ``after``) or the previous subscription (with its ``after``)
+        is dropped. ``owner`` is the :class:`VoiceClient`; its loop must be the loop of the station.
+        """
+        with self._lock:
+            station.bind(owner.loop)
+            old = self._playback
+            old_tap, self._tap = self._tap, None
+            self._playback = None
+            if old is not None:
+                old.stop(cleanup=True)
+            if old_tap is not None:
+                old_tap.station.detach(old_tap)
+            self._paused = False
+            self._tap = station.attach(self, owner, after)
+        self._notify()
+        if old is not None:
+            self._dispatch_after(old, None)
+        if old_tap is not None:
+            dispatch_leave(old_tap.after)
+
+    def leave_broadcast(self) -> None:
+        """Leave the broadcast, if subscribed: the tail of silence goes out and the ``after`` of the channel is called."""
+        with self._lock:
+            tap, self._tap = self._tap, None
+            if tap is None:
+                return
+            self._paused = False
+            tap.station.detach(tap)
+        self._notify()
+        dispatch_leave(tap.after)
+
     def stop_source(self) -> None:
-        """Stop the current source and call its ``after`` callback."""
+        """Stop the current source (or leave the broadcast) and call its ``after`` callback."""
+        if self._tap is not None:
+            self.leave_broadcast()
+            return
         with self._lock:
             pb = self._playback
         if pb is not None:
@@ -364,6 +468,10 @@ class SourceAudioTrack(MediaStreamTrack):
 
     def resume(self) -> None:
         with self._lock:
+            tap = self._tap
+            if tap is not None:
+                # после паузы канал играет с текущего места трансляции, пропущенное не догоняется
+                tap.seek_head()
             self._paused = False
         self._notify()
 
@@ -378,6 +486,7 @@ class SourceAudioTrack(MediaStreamTrack):
 
     def end(self) -> None:
         """Окончательно завершить трек (сессия закрывается без переноса трека)."""
+        self.leave_broadcast()
         super().stop()
         self._notify()
 
@@ -391,6 +500,7 @@ class SourceAudioTrack(MediaStreamTrack):
 
     def stats(self) -> Dict[str, int]:
         """Счётчики отправки (пейсер, тишина, недогрузка)."""
+        tap = self._tap
         return {
             'packets_sent': self.packets_sent,
             'bytes_sent': self.bytes_sent,
@@ -399,6 +509,8 @@ class SourceAudioTrack(MediaStreamTrack):
             'bursts': self.bursts,
             'resyncs': self.resyncs,
             'silent_skipped': self.silent_skipped,
+            'broadcast': tap is not None,
+            'broadcast_skipped': tap.skipped if tap is not None else 0,
         }
 
     def _end(self, pb: _Playback, error: Optional[Exception]) -> None:
@@ -413,19 +525,7 @@ class SourceAudioTrack(MediaStreamTrack):
 
     @staticmethod
     def _dispatch_after(pb: _Playback, error: Optional[Exception]) -> None:
-        after = pb.after
-        if after is None:
-            return
-
-        def run() -> None:
-            # after видит уже освобождённый источник (cleanup идёт в потоке-читателе)
-            pb.exited.wait(AFTER_JOIN_TIMEOUT)
-            try:
-                after(error)
-            except Exception:
-                _log.exception('ошибка в after-callback')
-
-        threading.Thread(target=run, name='lolka-voice-after', daemon=True).start()
+        dispatch_after(pb, error)
 
     async def _wait_tick(self, pacer: Any) -> None:
         late = await pacer.wait()
@@ -439,6 +539,64 @@ class SourceAudioTrack(MediaStreamTrack):
         ``SILENT_FRAMES_SENT`` кадров подряд не отдаёт, но время для неё идёт.
         ``MediaStreamError`` – трек завершён.
         """
+        self._pulling += 1
+        try:
+            return await self._pull_frame()
+        finally:
+            self._pulling -= 1
+            loop = self._loop
+            if loop is not None:
+                self._last_pull_tick = get_pacer(loop).fired
+
+    async def _tap_frame(self, tap: Any, pacer: Any) -> Optional[OpusFrame]:
+        """Кадр трансляции для этой комнаты: часы станции, своё RTP-состояние, хвост и тишина.
+
+        ``None`` – кадра сейчас нет (или тихий кадр пропущен), нужно перечитать состояние.
+        Кадр станции не меняется: наружу уходит новый ``OpusFrame`` с тем же payload.
+        """
+        if self._realign:
+            self._realign = False
+            self._burst_samples = 0
+            self._burst_counted = False
+            self._silent_run = 0
+            self._tail_left = 0
+        if self._burst_samples >= MAX_BURST * SAMPLES_PER_FRAME:
+            self._burst_samples = 0
+            self._burst_counted = False
+            await self._wait_tick(pacer)
+            return None
+        frame = tap.take()
+        if frame is None:
+            self._burst_samples = 0
+            self._burst_counted = False
+            await self._wait_tick(pacer)
+            return None
+        if tap.offset is None:
+            due = pacer.tick() * SAMPLES_PER_FRAME
+            tap.offset = max(self._sent, due - SAMPLES_PER_FRAME) - frame.timestamp
+        ts = frame.timestamp + tap.offset
+        if ts < self._sent:
+            tap.offset += self._sent - ts
+            ts = self._sent
+        self._sent = ts + frame.samples
+        if frame.silent:
+            self._silent_run += 1
+            self._tail_left = max(0, SILENT_FRAMES_SENT - self._silent_run)
+            if self._silent_run > SILENT_FRAMES_SENT:
+                self.silent_skipped += 1
+                return None
+        else:
+            self._silent_run = 0
+            self._tail_left = SILENT_FRAMES_SENT
+        self.packets_sent += 1
+        self.bytes_sent += len(frame.payload)
+        self._burst_samples += frame.samples
+        if self._burst_samples - frame.samples >= SAMPLES_PER_FRAME and not self._burst_counted:
+            self._burst_counted = True
+            self.bursts += 1
+        return OpusFrame(frame.payload, frame.samples, frame.level_dbov, frame.silent, ts)
+
+    async def _pull_frame(self) -> OpusFrame:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
             self._wake = asyncio.Event()
@@ -453,6 +611,12 @@ class SourceAudioTrack(MediaStreamTrack):
             with self._lock:
                 pb = self._playback
                 paused = self._paused
+                tap = self._tap
+            if tap is not None and not paused and (tap.station.publishing or tap.pending):
+                frame = await self._tap_frame(tap, pacer)
+                if frame is None:
+                    continue
+                return frame
             active = pb is not None and not paused
             if active:
                 tail = False
