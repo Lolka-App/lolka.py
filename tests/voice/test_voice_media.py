@@ -286,3 +286,41 @@ def test_frame_queue_close_and_stop_wake_the_writer():
     t1.join(2)
     assert not t1.is_alive()
     assert results == [False, False]
+
+
+def test_frame_ring_and_tap_semantics():
+    ring = vm.FrameRing()
+    tap = vm.RingTap(ring)
+    assert tap.take() is None and not tap.pending
+    frames = [vm.OpusFrame(bytes([i]) * 5, 960, -30, False, i * 960) for i in range(100)]
+    assert ring.get(0) is None
+    for frame in frames[:5]:
+        ring.publish(frame)
+    assert tap.pending
+    assert [tap.take() for _ in range(5)] == frames[:5]
+    assert tap.take() is None and tap.skipped == 0
+    # the ring keeps the last RING_FRAMES: older indexes are gone, unpublished ones are not there yet
+    for frame in frames[5:50]:
+        ring.publish(frame)
+    assert ring.head == 50
+    assert ring.get(50 - vm.RING_FRAMES - 1) is None
+    assert ring.get(50 - vm.RING_FRAMES) is frames[50 - vm.RING_FRAMES]
+    assert ring.get(49) is frames[49]
+    assert ring.get(50) is None and ring.get(-1) is None
+    # a lag over TAP_MAX_LAG jumps to the newest frame and counts the skipped ones
+    assert tap.take() is frames[49]
+    assert tap.skipped == 44
+    assert tap.take() is None
+    # up to TAP_MAX_LAG the tap catches up frame by frame
+    for frame in frames[50 : 50 + vm.TAP_MAX_LAG]:
+        ring.publish(frame)
+    assert [tap.take() for _ in range(vm.TAP_MAX_LAG)] == frames[50 : 50 + vm.TAP_MAX_LAG]
+    assert tap.skipped == 44
+    # seek_head drops everything published so far
+    ring.publish(frames[70])
+    assert tap.pending
+    tap.seek_head()
+    assert not tap.pending and tap.take() is None
+    ring.publish(frames[71])
+    assert tap.take() is frames[71]
+

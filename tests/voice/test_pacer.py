@@ -318,3 +318,75 @@ async def test_tail_of_silence_goes_out_during_the_warm_up_of_the_next_source():
     task.cancel()
     track.stop_source()
 
+
+
+class _Driver:
+    def __init__(self, pacer, log, name='d', fail=False):
+        self.pacer = pacer
+        self.log = log
+        self.name = name
+        self.fail = fail
+
+    def on_tick(self, tick):
+        self.log.append((self.name, tick))
+        if self.fail:
+            raise RuntimeError('driver failure')
+
+
+async def test_driver_runs_before_the_waiters_on_every_tick():
+    pacer = vm.Pacer(asyncio.get_running_loop())
+    log = []
+    pacer.add_driver(_Driver(pacer, log))
+
+    async def waiter():
+        for _ in range(10):
+            await pacer.wait()
+            log.append(('waiter', pacer.fired))
+
+    await asyncio.wait_for(waiter(), 3)
+    pacer.remove_driver(pacer._drivers[0])
+    ticks = [tick for name, tick in log if name == 'waiter']
+    assert len(ticks) == 10
+    for tick in ticks:
+        assert log.index(('d', tick)) < log.index(('waiter', tick))
+
+
+async def test_timer_runs_for_a_driver_without_waiters_and_stops_without_both():
+    pacer = vm.Pacer(asyncio.get_running_loop())
+    log = []
+    driver = _Driver(pacer, log)
+    pacer.add_driver(driver)
+    assert not pacer.idle
+    await asyncio.sleep(0.5)
+    assert 20 <= len(log) <= 27
+    ticks = [tick for _, tick in log]
+    assert all(b > a for a, b in zip(ticks, ticks[1:]))
+    pacer.remove_driver(driver)
+    assert pacer.idle
+    count = len(log)
+    await asyncio.sleep(0.1)
+    assert len(log) == count
+    # a waiter keeps the timer alive after the driver is gone, then it stops
+    fut = pacer.wait()
+    pacer.add_driver(driver)
+    pacer.remove_driver(driver)
+    assert not pacer.idle
+    await fut
+    assert pacer.idle
+
+
+async def test_failing_driver_does_not_stop_the_others():
+    pacer = vm.Pacer(asyncio.get_running_loop())
+    log = []
+    bad = _Driver(pacer, log, 'bad', fail=True)
+    good = _Driver(pacer, log, 'good')
+    pacer.add_driver(bad)
+    pacer.add_driver(good)
+    await asyncio.sleep(0.3)
+    names = [name for name, _ in log]
+    assert names.count('bad') >= 10
+    assert names.count('good') == names.count('bad')
+    pacer.remove_driver(bad)
+    pacer.remove_driver(good)
+    assert pacer.idle
+

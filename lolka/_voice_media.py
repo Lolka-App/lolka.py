@@ -67,6 +67,11 @@ SILENT_FRAMES_SENT = 5
 MAX_BURST = 3
 RESYNC_FRAMES = 10
 LATE_TICK_SECONDS = 0.005
+# Трансляция: кольцо готовых кадров станции, на сколько кадров подписка может отстать,
+# сколько кадров нужно в очереди источника перед первой публикацией.
+RING_FRAMES = 32
+TAP_MAX_LAG = RESYNC_FRAMES
+START_FRAMES = 5
 
 
 class OpusFrame:
@@ -414,19 +419,78 @@ class FrameQueue:
             return len(self._items)
 
 
+# Кольцо кадров трансляции
+
+
+class FrameRing:
+    """Кольцо последних опубликованных кадров станции: кадры неизменяемы и общие для всех подписок."""
+
+    __slots__ = ('head', '_slots', '_size')
+
+    def __init__(self, size: int = RING_FRAMES) -> None:
+        self._size = size
+        self._slots: List[Optional[OpusFrame]] = [None] * size
+        #: монотонный индекс следующей публикации
+        self.head = 0
+
+    def publish(self, frame: OpusFrame) -> None:
+        self._slots[self.head % self._size] = frame
+        self.head += 1
+
+    def get(self, index: int) -> Optional[OpusFrame]:
+        """Кадр по индексу; ``None``, если он ещё не опубликован или уже перезаписан."""
+        if index < 0 or index >= self.head or index < self.head - self._size:
+            return None
+        return self._slots[index % self._size]
+
+
+class RingTap:
+    """Курсор подписки в :class:`FrameRing`. Отставшая больше :data:`TAP_MAX_LAG` подписка прыгает к новейшему кадру."""
+
+    __slots__ = ('ring', 'cursor', 'skipped')
+
+    def __init__(self, ring: FrameRing) -> None:
+        self.ring = ring
+        self.cursor = ring.head
+        #: сколько кадров пропущено прыжками
+        self.skipped = 0
+
+    @property
+    def pending(self) -> bool:
+        return self.ring.head > self.cursor
+
+    def seek_head(self) -> None:
+        """Начать с первого кадра, который будет опубликован после этого вызова."""
+        self.cursor = self.ring.head
+
+    def take(self) -> Optional[OpusFrame]:
+        head = self.ring.head
+        lag = head - self.cursor
+        if lag > TAP_MAX_LAG:
+            self.skipped += lag - 1
+            self.cursor = head - 1
+        frame = self.ring.get(self.cursor)
+        if frame is None:
+            return None
+        self.cursor += 1
+        return frame
+
+
 # Пейсер: один тик 20 мс на event loop
 
 
 class Pacer:
     """Общий таймер 20 мс на event loop с абсолютным расписанием ``t0 + n * 20 мс``.
 
-    Не копит дрейф и работает, только пока есть ждущие тика.
+    Не копит дрейф и работает, только пока есть ждущие тика или драйверы. Драйвер
+    (``on_tick(tick)``) вызывается на каждом тике раньше, чем выполняются ждущие futures.
     """
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
         self.t0 = loop.time()
         self._waiters: List[asyncio.Future] = []
+        self._drivers: List[Any] = []
         self._handle: Optional[asyncio.TimerHandle] = None
         self._next = 0
         #: номер последнего сработавшего тика (расписание, а не момент пробуждения)
@@ -438,7 +502,10 @@ class Pacer:
 
     @property
     def idle(self) -> bool:
-        return self._handle is None and not self._waiters
+        return self._handle is None and not self._waiters and not self._drivers
+
+    def _schedule(self) -> None:
+        self._handle = self.loop.call_at(self.t0 + self._next * FRAME_DURATION, self._fire)
 
     def wait(self) -> 'asyncio.Future[float]':
         """Future, который выполнится на ближайшем тике; результат – опоздание тика в секундах."""
@@ -446,17 +513,44 @@ class Pacer:
         self._waiters.append(fut)
         if self._handle is None:
             self._next = self.tick() + 1
-            self._handle = self.loop.call_at(self.t0 + self._next * FRAME_DURATION, self._fire)
+            self._schedule()
         return fut
+
+    def add_driver(self, driver: Any) -> None:
+        """Подключить драйвер (только из потока loop): его ``on_tick(tick)`` зовётся на каждом тике."""
+        if driver in self._drivers:
+            return
+        self._drivers.append(driver)
+        if self._handle is None:
+            self._next = self.tick() + 1
+            self._schedule()
+
+    def remove_driver(self, driver: Any) -> None:
+        """Отключить драйвер (только из потока loop)."""
+        try:
+            self._drivers.remove(driver)
+        except ValueError:
+            return
+        if not self._drivers and not self._waiters and self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
 
     def _fire(self) -> None:
         self._handle = None
         self.fired = self._next
         late = max(0.0, self.loop.time() - (self.t0 + self._next * FRAME_DURATION))
+        for driver in list(self._drivers):
+            try:
+                driver.on_tick(self.fired)
+            except Exception:
+                _log.exception('voice: pacer driver failed')
         waiters, self._waiters = self._waiters, []
         for fut in waiters:
             if not fut.done():
                 fut.set_result(late)
+        if self._drivers:
+            self._next = max(self.fired + 1, self.tick() + 1)
+            self._schedule()
 
 
 _pacers: 'weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Pacer]' = weakref.WeakKeyDictionary()
