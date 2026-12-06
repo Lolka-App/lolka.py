@@ -1,0 +1,3 @@
+aiohttp>=3.7.4,<4
+audioop-lts; python_version>='3.13'
+av>=14,<20

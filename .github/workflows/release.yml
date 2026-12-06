@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: python -m pip install -e ".[voice]" pytest pytest-asyncio
+      - name: tests (the vendored core must be complete)
+        run: python -m pytest tests/voice -v
+        env:
+          LOLKA_RELEASE_CHECK: '1'
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: python -m pip install --upgrade build pytest
+      - run: python -m build
+      - name: the vendored core is complete in the wheel and in the sdist
+        run: python tools/check_dist.py dist --release
+      - name: the files of dist fit into the PyPI limit
+        run: |
+          ls -l dist
+          python - <<'PY'
+          import glob, os
+          for path in glob.glob('dist/*'):
+              size = os.path.getsize(path) / 2**20
+              assert size <= 95, f'{path} is {size:.1f} MB, over 95 MB'
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

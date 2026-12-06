@@ -1,0 +1,75 @@
+# GitLab CI lolka.py: быстрые юнит-тесты (без dev-стенда) на любых ветках и MR, затем зеркало main и тегов v* на GitHub.
+# Тесты идут на Linux docker-раннерах (без тегов), как в lolka-voice.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages: [test, mirror]
+
+unit-tests:
+  stage: test
+  image: python:3.12-slim
+  timeout: 20m
+  interruptible: true
+  variables:
+    PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg libopus0
+    - pip install -q -e . pytest pytest-asyncio
+  script:
+    - python -m pytest tests/test_lolka.py tests/voice -q
+
+# Зеркало на GitHub. Основной репозиторий - GitLab; в GitHub уходят только ветка main и теги v*, и только после зелёных
+# тестов. Тег v* в GitLab -> тесты -> тег v* на GitHub -> там срабатывает .github/workflows/release.yml (сборка и
+# публикация через trusted publishing, OIDC; с self-hosted GitLab он не работает). Сам workflow не трогаем.
+# Авторизация: переменная GITHUB_TOKEN (fine-grained PAT с записью в Lolka-App/lolka.py; env_var, masked, protected, raw).
+# Права токена: Contents - Read and write, Workflows - Read and write, Metadata - Read; срока действия нет.
+# Токен не попадает ни в URL, ни в аргументы git: его подставляет credential-хелпер внутри своего процесса, поэтому
+# в трассе (CI_DEBUG_TRACE) виден только неподставленный $GITHUB_TOKEN. Производных вроде base64 в job нет.
+# Пуш без --force: если GitHub разошёлся с GitLab, job падает и ничего не затирает.
+github-mirror:
+  stage: mirror
+  image: alpine:3
+  needs: [unit-tests]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v/
+  variables:
+    GIT_DEPTH: "0"
+    GIT_STRATEGY: clone
+  resource_group: github-mirror
+  before_script:
+    - apk add --no-cache git
+  script:
+    - |
+      if [ -z "${GITHUB_TOKEN:-}" ]; then
+        echo "GITHUB_TOKEN недоступна для $CI_COMMIT_REF_NAME (protected=$CI_COMMIT_REF_PROTECTED); переменная protected – видна только на protected main и protected-тегах v*" >&2
+        exit 1
+      fi
+    - |
+      CRED='!f() { [ "$1" = get ] || exit 0; echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
+      GH=https://github.com/Lolka-App/lolka.py.git
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        git -c credential.helper= -c credential.helper="$CRED" push "$GH" "refs/tags/$CI_COMMIT_TAG"
+        exit 0
+      fi
+      if git -c credential.helper= -c credential.helper="$CRED" push "$GH" "$CI_COMMIT_SHA:refs/heads/$CI_COMMIT_BRANCH"; then
+        exit 0
+      fi
+      # Отказ: либо пайплайн более старого коммита main пришёл после нового, либо GitHub реально разошёлся.
+      git -c credential.helper= -c credential.helper="$CRED" fetch "$GH" "refs/heads/$CI_COMMIT_BRANCH"
+      if git merge-base --is-ancestor "$CI_COMMIT_SHA" FETCH_HEAD && git merge-base --is-ancestor FETCH_HEAD "refs/remotes/origin/$CI_COMMIT_BRANCH"; then
+        echo "Пропуск: GitHub уже на более новом коммите из GitLab"
+        exit 0
+      fi
+      if git merge-base --is-ancestor FETCH_HEAD "$CI_COMMIT_SHA"; then
+        echo "Пуш отклонён не из-за расхождения: GitHub позади, fast-forward возможен. Смотри ошибку git выше (права токена Contents/Workflows, сеть)" >&2
+        exit 1
+      fi
+      echo "GitHub разошёлся с GitLab – ничего не затёрто" >&2
+      exit 1
