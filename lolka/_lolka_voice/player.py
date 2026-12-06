@@ -17,8 +17,10 @@ import threading
 from typing import Any, Callable, Dict, Optional
 
 from . import _core
+from .errors import MediaStreamError
 from .events import pump
 from .lifecycle import init
+from .native import OGG_OPUS
 
 _log = logging.getLogger("lolka.voice")
 
@@ -32,17 +34,23 @@ _tokens = itertools.count(1)
 _generations = itertools.count(2)
 
 
-def dispatch_after(pb: "_Playback", error: Optional[Exception]) -> None:
-    """Вызвать `after` источника в отдельном потоке, когда его читатель вышел (cleanup уже сделан)."""
-    after = pb.after
-    if after is None:
+def dispatch_after(pb: "_Playback", error: Optional[Exception], natural: bool = False, call_after: bool = True) -> None:
+    """Вызвать `after` источника в отдельном потоке, когда его читатель вышел (cleanup уже сделан).
+
+    `natural` - источник доиграл сам (пейсер дошёл до маркера конца): нативный читатель тогда ещё ждёт код выхода ffmpeg.
+    `call_after=False` - только довести источник до освобождения (закрытие плеера).
+    """
+    after = pb.after if call_after else None
+    if after is None and not pb.settles:
         return
 
     def run() -> None:
-        # after видит уже освобождённый источник (cleanup идёт в потоке-читателе)
-        pb.exited.wait(AFTER_JOIN_TIMEOUT)
+        # after видит уже освобождённый источник (cleanup идёт в потоке-читателе или в settle)
+        err = pb.settle(natural, error)
+        if after is None:
+            return
         try:
-            after(error)
+            after(err)
         except Exception:
             _log.exception("error in the after callback")
 
@@ -64,7 +72,21 @@ def dispatch_leave(after: Optional[AfterCallback]) -> None:
 
 
 class _Playback:
-    """Один проигрываемый источник и поток, который его читает."""
+    """Один проигрываемый источник. Общая часть: Python-читатель (`_PyPlayback`) и нативный читатель (`_NativePlayback`)."""
+
+    settles = False  # нужен ли settle() даже без after (нативный читатель освобождает источник в нём)
+    reader: Any = None
+
+    def settle(self, natural: bool, error: Optional[Exception]) -> Optional[Exception]:
+        """Поток `after`: дождаться выхода читателя и освобождения источника, вернуть ошибку для `after`."""
+        raise NotImplementedError
+
+    def stop(self, cleanup: bool = True) -> None:
+        raise NotImplementedError
+
+
+class _PyPlayback(_Playback):
+    """Источник, который читает поток Python."""
 
     def __init__(self, target: Any, gen: int, source: Any, after: Optional[AfterCallback], wait_for: Optional["_Playback"] = None) -> None:
         self.target = target
@@ -87,6 +109,10 @@ class _Playback:
         self._cleanup = cleanup
         self._stop.set()
         self.target.wake_writers()
+
+    def settle(self, natural: bool, error: Optional[Exception]) -> Optional[Exception]:
+        self.exited.wait(AFTER_JOIN_TIMEOUT)
+        return error
 
     def _do_cleanup(self) -> None:
         if self._cleaned:
@@ -153,6 +179,139 @@ class _Playback:
             self.exited.set()
 
 
+class _NativePlayback(_Playback):
+    """Источник, пайп которого читает ядро. Python-потока-читателя нет: конец приходит событием `sender_end`/`feed_end`,
+    освобождение источника и код выхода ffmpeg - в `settle` (поток `after`)."""
+
+    settles = True
+
+    def __init__(self, target: Any, gen: int, source: Any, after: Optional[AfterCallback], ninput: Any,
+                 reader: Any = None, token: Optional[int] = None) -> None:
+        if bool(source.is_opus()) != (ninput.kind == OGG_OPUS):
+            raise ValueError("the native input does not match is_opus()")
+        self.target = target
+        self.gen = gen
+        self.source = source
+        self.after = after
+        self.ninput = ninput
+        self.origin = ninput.origin
+        self.passthrough = ninput.kind == OGG_OPUS
+        self.token = token if token is not None else next(_tokens)
+        self.error: Optional[Exception] = None
+        self.exited = threading.Event()
+        self._cleanup = True
+        self._cleaned = False
+        self._settle_lock = threading.Lock()
+        self._settled = False
+        self._result: Optional[Exception] = None
+        if reader is None:
+            from .native import handle_of
+
+            reader = _core.Reader(target, handle_of(ninput.fileobj), ninput.kind, gen, self.token, gain=ninput.gain)
+        self.reader = reader
+        ninput._bind(reader)
+
+    def stop(self, cleanup: bool = True) -> None:
+        self._cleanup = cleanup
+        self.reader.stop()
+
+    def _do_cleanup(self) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+        try:
+            self.source.cleanup()
+        except Exception:
+            _log.exception("error while cleaning up the audio source")
+
+    def adopt(self, source: Any, ninput: Any) -> "_NativePlayback":
+        """`replace_source` на тот же пайп: читатель остаётся, меняются источник (обёртка) и громкость."""
+        new = _NativePlayback(self.target, self.gen, source, self.after, ninput, reader=self.reader, token=self.token)
+        if self.ninput is not ninput:  # библиотека могла отдать тот же объект: его привязку к читателю не снимаем
+            self.ninput._bind(None)
+        self.exited.set()  # читатель теперь у нового; у прежнего нет ни потока, ни cleanup
+        self._settled = True
+        return new
+
+    def release_detached(self) -> None:
+        """`replace_source` на другой источник: читатель остановлен, непрочитанное отдано прежнему источнику."""
+        self.ninput._bind(None)
+        raw, partial = self.reader.detach()
+        # непрочитанное принадлежит владельцу пайпа: внешняя обёртка (PCMVolumeTransformer, свой класс) читает через него
+        hook = getattr(self.origin, "_lolka_native_detached", None) or getattr(self.source, "_lolka_native_detached", None)
+        if hook is not None:
+            try:
+                hook(raw, partial)
+            except Exception:
+                _log.exception("error while handing the stream back to the audio source")
+        self._cleanup = False
+        self._settled = True
+        self.exited.set()
+
+    def settle(self, natural: bool, error: Optional[Exception]) -> Optional[Exception]:
+        with self._settle_lock:
+            if self._settled:
+                return self._result
+            self._settled = True
+            err = error
+            try:
+                self.reader.wait(int(AFTER_JOIN_TIMEOUT * 1000))
+                if natural:
+                    err = self._natural_error(err)
+                if self._cleanup:
+                    self._do_cleanup()
+            except Exception as exc:
+                _log.exception("voice: native playback finish failed")
+                err = err or exc
+            finally:
+                self.ninput._bind(None)
+                self.exited.set()
+            self._result = err
+            return err
+
+    def _natural_error(self, error: Optional[Exception]) -> Optional[Exception]:
+        """Источник доиграл сам: код выхода ffmpeg важнее ошибки разбора (приоритет как у Python-пути)."""
+        failed = self.reader.result()["state"] == "error"
+        finished = getattr(self.source, "_lolka_native_finished", None)
+        if finished is not None:
+            try:
+                # читатель споткнулся сам, ffmpeg обычно ещё жив: код выхода не ждём, берём только уже известный
+                finished(0.0 if failed else AFTER_JOIN_TIMEOUT)
+            except Exception:
+                _log.exception("error while waiting for the audio source to finish")
+        current = getattr(self.source, "_current_error", None)
+        if isinstance(current, Exception):
+            return current
+        if error is not None:
+            return error
+        res = self.reader.result()
+        if res["state"] == "error":
+            return MediaStreamError("ffmpeg output: " + (res["message"] or f"os error {res['os_error']}"))
+        return None
+
+
+def _native_input_of(source: Any) -> Optional[Any]:
+    hook = getattr(source, "_lolka_native_input", None)
+    if hook is None:
+        return None
+    try:
+        return hook()
+    except Exception:
+        _log.debug("native input is unavailable, falling back to the Python reader", exc_info=True)
+        return None
+
+
+def _make_playback(target: Any, gen: int, source: Any, after: Optional[AfterCallback], wait_for: Optional[_Playback] = None) -> _Playback:
+    """Выбрать путь: нативный читатель, если источник его предлагает и ядро смогло открыть пайп, иначе Python-поток."""
+    ninput = _native_input_of(source)
+    if ninput is not None:
+        try:
+            return _NativePlayback(target, gen, source, after, ninput)
+        except Exception:
+            _log.debug("native reader did not start, falling back to the Python reader", exc_info=True)
+    return _PyPlayback(target, gen, source, after, wait_for=wait_for)
+
+
 _APPLICATIONS = ("voip", "audio", "lowdelay")
 _BANDWIDTHS = ("narrow", "medium", "wide", "superwide", "full")
 _SIGNALS = ("auto", "voice", "music")
@@ -202,7 +361,7 @@ class _SourcePlayer:
             self._paused = False
             self._frozen_played = self._target.played_samples(pb.gen)
             pb.stop(cleanup=True)
-        dispatch_after(pb, pb.error)
+        dispatch_after(pb, pb.error, natural=True)
 
     def _drop_current(self) -> None:
         """Под lock: бросить кадры текущего поколения (читатель прежнего источника выйдет сам)."""
@@ -224,7 +383,7 @@ class _SourcePlayer:
             self._drop_current()
             if not passthrough:
                 self._target.set_encoder(**kwargs)
-            self._playback = _Playback(self._target, self._gen, source, after, wait_for=old)
+            self._playback = _make_playback(self._target, self._gen, source, after, wait_for=old)
             self._paused = False
             self._frozen_played = 0
             if old is not None:
@@ -264,8 +423,29 @@ class _SourcePlayer:
             old = self._playback
             if old is None:
                 raise ValueError("nothing is being played")
-            self._playback = _Playback(self._target, self._gen, source, old.after, wait_for=old)
-            old.stop(cleanup=False)
+            self._playback = self._replacement(old, source)
+
+    def _replacement(self, old: _Playback, source: Any) -> _Playback:
+        """Под lock: playback для `replace_source`. Тот же пайп - читатель остаётся, иначе прежний читатель останавливается
+        (нативный отдаёт непрочитанное прежнему источнику), а новый источник выбирает путь сам."""
+        if isinstance(old, _NativePlayback):
+            ninput = _native_input_of(source)
+            if ninput is not None and ninput.origin is old.origin and ninput.kind == old.ninput.kind:
+                try:
+                    return old.adopt(source, ninput)
+                except Exception:
+                    _log.debug("native reader could not be kept, switching to the Python reader", exc_info=True)
+            old.release_detached()
+            if ninput is not None:
+                try:
+                    return _NativePlayback(self._target, self._gen, source, old.after, ninput)
+                except Exception:
+                    _log.debug("native reader did not start, falling back to the Python reader", exc_info=True)
+            return _PyPlayback(self._target, self._gen, source, old.after)
+        # прежним читает Python-поток: он мог стоять в read() того же пайпа, поэтому новый тоже идёт Python-путём
+        new = _PyPlayback(self._target, self._gen, source, old.after, wait_for=old)
+        old.stop(cleanup=False)
+        return new
 
     def _check_replace(self) -> None:
         pass
@@ -274,6 +454,12 @@ class _SourcePlayer:
     def source(self) -> Optional[Any]:
         pb = self._playback
         return pb.source if pb is not None else None
+
+    def _reader_stats(self) -> Optional[Dict[str, Any]]:
+        """Счётчики нативного читателя текущего источника (`None` - источник читает Python-поток или ничего не играет)."""
+        pb = self._playback
+        reader = pb.reader if pb is not None else None
+        return dict(reader.result()) if reader is not None else None
 
     @property
     def is_playing(self) -> bool:
@@ -323,6 +509,8 @@ class _SourcePlayer:
             pb, self._playback = self._playback, None
             if pb is not None:
                 pb.stop(cleanup=True)
+        if pb is not None:
+            dispatch_after(pb, None, call_after=False)
         self._unsubscribe()
         self._target.close()
 
@@ -464,6 +652,7 @@ class Player(_SourcePlayer):
         skipped = data.pop("skipped", 0)
         data["broadcast"] = self._feed is not None
         data["broadcast_skipped"] = skipped
+        data["reader"] = self._reader_stats()
         return data
 
     def close(self) -> None:
@@ -565,6 +754,7 @@ class FeedPlayer(_SourcePlayer):
     def stats(self) -> Dict[str, Any]:
         data = dict(self.feed.stats())
         data["status"] = self.status
+        data["reader"] = self._reader_stats()
         return data
 
     def close(self) -> None:
