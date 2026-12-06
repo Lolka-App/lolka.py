@@ -218,6 +218,16 @@ What changed in 0.7.0
 - **``signal_type`` of ``vc.play()`` is applied** (``'auto'``, ``'voice'``, ``'music'``).
 - **``vc.stats()`` has ``drops``, ``queued_frames`` and ``transport_state``**; the other keys are unchanged.
 - **A broadcast may serve channels of several event loops.**
+- **FFmpeg sources are read by the core.** ``FFmpegOpusAudio``, ``FFmpegPCMAudio`` and ``PCMVolumeTransformer`` over
+  ``FFmpegPCMAudio`` hand the ffmpeg pipe to the native core: it reads and parses the output (and applies the volume of
+  the transformer, also while playing) in its own thread without the GIL, so the Python reader thread is gone. Your own
+  ``AudioSource``, subclasses with their own ``read()``, ``PCMAudio(stream)``, nested transformers and sources that were
+  already read from Python go the old way. Under a CPU quota prefer the FFmpeg classes to your own sources.
+- **``after`` waits for the ffmpeg exit code** for up to 2 seconds, so a non-zero code still reaches it as
+  ``FFmpegProcessError``. A broken Ogg stream from ffmpeg is a ``lolka.MediaStreamError``.
+- **The tail of PCM is padded with zeros** to a whole 20 ms frame, as before.
+- **Two or three more file descriptors per playing source** (the core keeps its own copy of the pipe): mind the soft
+  limit of 256 on macOS when you play many sources at once (``ulimit -n``).
 - The internal modules ``lolka._voice_impl``, ``_voice_media`` and ``_voice_broadcast`` are gone (replaced by
   ``lolka._lolka_voice``); they were never public.
 

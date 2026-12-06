@@ -107,8 +107,8 @@ class OggStream:
             yield page
             page = self._next_page()
 
-    def iter_packets(self) -> Generator[bytes, None, None]:
-        partial = b''
+    def iter_packets(self, partial: bytes = b'') -> Generator[bytes, None, None]:
+        # ``partial`` - the start of a packet cut by the previous reader (see FFmpegAudio._lolka_native_detached)
         for page in self._iter_pages():
             for data, complete in page.iter_packets():
                 partial += data

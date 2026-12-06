@@ -713,6 +713,11 @@ class VoiceClient(VoiceProtocol):
         apply to them. PCM based sources are encoded to Opus once, with the
         parameters below.
 
+        The output of :class:`FFmpegOpusAudio`, :class:`FFmpegPCMAudio` and of a :class:`PCMVolumeTransformer`
+        over :class:`FFmpegPCMAudio` is read by the native core, not by Python; ``after`` then also waits
+        (up to 2 seconds) for the exit code of ffmpeg, so a failure arrives as :class:`FFmpegProcessError`.
+        Sources with their own ``read()`` and :class:`PCMAudio` are read in Python as before.
+
         With an :class:`AudioBroadcast` the channel starts playing the broadcast from the place it is at
         right now (the encoder parameters are ignored: they are set in :meth:`AudioBroadcast.play`).
         ``after`` is called once, when the channel leaves the broadcast: :meth:`stop`,

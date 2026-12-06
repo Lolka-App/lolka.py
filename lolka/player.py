@@ -144,6 +144,30 @@ class PCMAudio(AudioSource):
         return ret
 
 
+class _PrefixedStream:
+    """``raw`` first, then the rest of ``stream``: the bytes the core took from the pipe before it let go of it."""
+
+    def __init__(self, raw: bytes, stream: IO[bytes]) -> None:
+        self._raw = raw
+        self._stream = stream
+
+    def read(self, size: int = -1) -> bytes:
+        raw = self._raw
+        if not raw:
+            return self._stream.read(size)
+        if size < 0:
+            self._raw = b''
+            return raw + self._stream.read()
+        if size <= len(raw):
+            self._raw = raw[size:]
+            return raw[:size]
+        self._raw = b''
+        return raw + self._stream.read(size - len(raw))
+
+    def close(self) -> None:
+        self._stream.close()
+
+
 # ffmpeg runs below the bot's priority: with few cores it must not take time from packet sending
 FFMPEG_NICE = 10
 
@@ -218,6 +242,7 @@ class FFmpegAudio(AudioSource):
         self._pipe_reader_thread: Optional[threading.Thread] = None
         self._current_error: Optional[Exception] = None
         self._stopped: bool = False
+        self._py_read: bool = False
 
         if piping_stdin:
             n = f'popen-stdin-writer:pid-{self._process.pid}'
@@ -271,6 +296,38 @@ class FFmpegAudio(AudioSource):
 
             stderr_info = stderr_text if stderr_text else '<no stderr>'
             self._current_error = FFmpegProcessError(f'FFmpeg exited with code {ret}. Stderr: {stderr_info}')
+
+    def _native_pipe_ok(self) -> bool:
+        """Whether the core may read ffmpeg stdout itself: nobody has read it from Python and it has a descriptor."""
+        if self._py_read or self._process is MISSING:
+            return False
+        try:
+            self._stdout.fileno()
+        except Exception:
+            return False
+        return True
+
+    def _lolka_native_finished(self, timeout: float) -> None:
+        """Called by the voice core after it has read the pipe to the end: wait for the ffmpeg exit code."""
+        proc = self._process
+        if proc is MISSING:
+            return
+        try:
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return
+        self._check_process_returncode()
+
+    def _lolka_native_detached(self, raw: bytes, partial: bytes) -> None:
+        """The core stopped reading the pipe but the source goes on: Python reads the rest.
+
+        ``raw`` is what the core has already taken from the pipe and not parsed, it goes first.
+        ``partial`` is the beginning of an unfinished Ogg packet.
+        """
+        self._py_read = True
+        if self._process is MISSING:
+            return
+        self._stdout = _PrefixedStream(raw, self._stdout)  # type: ignore # a read()-only wrapper
 
     def _kill_process(self) -> None:
         # check if FFmpeg process failed
@@ -428,7 +485,15 @@ class FFmpegPCMAudio(FFmpegAudio):
 
         super().__init__(source, executable=executable, args=args, **subprocess_kwargs)
 
+    def _lolka_native_input(self) -> Any:
+        if type(self).read is not FFmpegPCMAudio.read or not self._native_pipe_ok():
+            return None
+        from ._lolka_voice.native import PCM_S16LE, NativeInput
+
+        return NativeInput(self._stdout, PCM_S16LE, origin=self)
+
     def read(self) -> bytes:
+        self._py_read = True
         ret = self._stdout.read(OpusEncoder.FRAME_SIZE)
         if len(ret) != OpusEncoder.FRAME_SIZE:
             # Check for FFmpeg process failure when read returns incomplete data
@@ -730,7 +795,20 @@ class FFmpegOpusAudio(FFmpegAudio):
 
         return codec, bitrate
 
+    def _lolka_native_input(self) -> Any:
+        if type(self).read is not FFmpegOpusAudio.read or not self._native_pipe_ok():
+            return None
+        from ._lolka_voice.native import OGG_OPUS, NativeInput
+
+        return NativeInput(self._stdout, OGG_OPUS, origin=self)
+
+    def _lolka_native_detached(self, raw: bytes, partial: bytes) -> None:
+        super()._lolka_native_detached(raw, partial)
+        if self._process is not MISSING:
+            self._packet_iter = OggStream(self._stdout).iter_packets(partial)
+
     def read(self) -> bytes:
+        self._py_read = True
         data = next(self._packet_iter, b'')
         if not data:
             # Check for FFmpeg process failure when read returns empty
@@ -771,6 +849,7 @@ class PCMVolumeTransformer(AudioSource, Generic[AT]):
             raise ClientException('AudioSource must not be Opus encoded.')
 
         self.original: AT = original
+        self._native_input: Any = None
         self.volume = volume
 
     @property
@@ -781,6 +860,27 @@ class PCMVolumeTransformer(AudioSource, Generic[AT]):
     @volume.setter
     def volume(self, value: float) -> None:
         self._volume = max(value, 0.0)
+        native_input = self._native_input
+        if native_input is not None:
+            native_input.set_gain(self._volume)
+
+    def _lolka_native_input(self) -> Any:
+        # only a plain FFmpegPCMAudio under the transformer: nested transformers and other sources read in Python
+        original = self.original
+        if type(self).read is not PCMVolumeTransformer.read or not isinstance(original, FFmpegPCMAudio):
+            return None
+        native_input = original._lolka_native_input()
+        if native_input is None:
+            return None
+        native_input.set_gain(self._volume)
+        self._native_input = native_input
+        return native_input
+
+    def _lolka_native_finished(self, timeout: float) -> None:
+        finished = getattr(self.original, '_lolka_native_finished', None)
+        if finished is not None:
+            finished(timeout)
+        self._current_error = getattr(self.original, '_current_error', None)
 
     def cleanup(self) -> None:
         self.original.cleanup()

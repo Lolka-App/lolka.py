@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+
+MANIFEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", *"lolka/_lolka_voice".split("/"), "MANIFEST.json")
 
 SCRIPT = r"""
 import asyncio, json, platform
@@ -43,8 +46,12 @@ def test_import_and_non_voice_api_work_while_voice_says_which_platform_is_missin
     run = subprocess.run([sys.executable, "-c", SCRIPT], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr
     out = json.loads(run.stdout.strip().splitlines()[-1])
+    with open(MANIFEST) as f:
+        platforms = json.load(f)["platforms"]
     assert out["broadcast"] == "AudioBroadcast"
     for name, error in (("client", "RuntimeError"), ("media_error", "AttributeError")):
         assert out[name][0] == error, name
         assert "no native voice core for " in out[name][1] and "sparc64" in out[name][1], name
-        assert "available platforms: " in out[name][1] and "windows-x86_64" in out[name][1], name
+        assert "available platforms: " in out[name][1], name
+        for key in platforms:
+            assert key in out[name][1], name
