@@ -41,11 +41,11 @@
     "native.py": "0f66d64fdaca8a66a1f26e97b6d2793dfe76c9a9ba4af3559d0dca912e79ea54",
     "ogg.py": "1f06b648e64087ab763230c3145487abea4bcf0ddd13a262a5389f5eaea5e373",
     "player.py": "4ec6c81c8d05147e550b11bbefe7c42fc10e58b8d208f80022d14a641051ce6d",
-    "receive.py": "7eff58b9f4ed510f63c9449096bf6916ecb75f7d365ed2214114ec2a82fb1386",
+    "receive.py": "6d1d0d161b354e939b9a2ddbe1a2e0b71e66d784b92096fbd5d38554c443fa6f",
     "sdp.py": "e94372ce1af241a9201c1be507fa4944b57ba71eadb2e0bc07d169a81c927771",
-    "session.py": "170de43b5c78352959f787881aa781895e0ac729610ced008eb1e42f387f5006",
+    "session.py": "aca38cf2d139dd76c605bee5f048517e0a94f945000c25c495010cc8474a3a2a",
     "signaling.py": "3d58838704f60bdc32cee0cdc80f82c87038a3ff9242e5ba4264e2dc232d1b31",
-    "transport.py": "710bb4cef85cedf76dc67308dcb72a362740ffb55f00fc591204fec9198ce49a"
+    "transport.py": "7fcdcb794e13be890ab6f2edccc39aafe762b8f419e57c0adbc7b6a01e7ca33a"
   },
   "platforms": [
     "linux-aarch64",
@@ -56,6 +56,6 @@
     "macos-x86_64",
     "windows-x86_64"
   ],
-  "source_commit": "bcfd977ec16f8d522fce097d1239bd2658923bba",
+  "source_commit": "00e664de6f11df4739fb4a31eec4ad61dd758588",
   "version": "0.3.0"
 }

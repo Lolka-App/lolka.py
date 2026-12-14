@@ -17,7 +17,7 @@ from . import _core
 from .caps import recv_capabilities
 from .errors import MediaStreamError
 from .events import pump
-from .transport import RecvTransport
+from .transport import DISCONNECTED_GRACE, RecvTransport
 
 _log = logging.getLogger("lolka.voice")
 
@@ -303,6 +303,8 @@ class RecvSession:
         on_track_ended: Optional[Callable[[str], Any]] = None,
         on_error: Optional[Callable[[BaseException], Any]] = None,
         max_closed_sections: int = DEFAULT_MAX_CLOSED_SECTIONS,
+        on_transport_lost: Optional[Callable[[str, RecvTransport], Any]] = None,
+        disconnected_grace: float = DISCONNECTED_GRACE,
     ) -> None:
         self._request = request
         self._opus = opus
@@ -312,6 +314,8 @@ class RecvSession:
         self._on_track_ended = on_track_ended
         self._on_error = on_error or (lambda error: None)
         self._max_closed = max_closed_sections
+        self._on_transport_lost = on_transport_lost
+        self._disconnected_grace = disconnected_grace
         self._consumers: Dict[str, RemoteAudio] = {}
         self._by_consumer_id: Dict[str, RemoteAudio] = {}
         self._by_ssrc: Dict[int, RemoteAudio] = {}
@@ -337,9 +341,14 @@ class RecvSession:
         await self._starting
 
     def _new_transport(self, params: dict) -> RecvTransport:
-        transport = RecvTransport(f"{self._name}-recv", params)
+        transport = RecvTransport(f"{self._name}-recv", params, self._transport_lost, self._disconnected_grace)
         self._unsubscribers[id(transport)] = pump.subscribe("audio", transport.peer.id, transport._loop, self._on_audio)
         return transport
+
+    def _transport_lost(self, state: str, transport: RecvTransport) -> None:
+        # закрытие сессии и плановое пересоздание закрывают транспорт сами (потери нет); сюда доходит только настоящая
+        if not self.closed and self._on_transport_lost is not None:
+            self._on_transport_lost(state, transport)
 
     def _close_transport(self, transport: RecvTransport) -> None:
         unsubscribe = self._unsubscribers.pop(id(transport), None)

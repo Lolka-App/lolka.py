@@ -3,7 +3,8 @@
 Контракт для VoiceClient (lolka.py, pylolka): `on_track(remote, user_id, producer_id)` получает `RemoteAudio` (источник, не вид; `remote.track()` даёт новый вид, `remote.subscribe_pcm(write)` - подписку); `start()`, `close()`, `request_receive()`, `stats()`,
 `on_closed(reason)`, `on_track_ended(producer_id)`, `endpoint`, `token`, `receiving`, `consumers`.
 `on_closed` вызывается, когда сессия закончилась не по инициативе владельца: `"kicked"` (сервер выкинул пира
-из комнаты, например при переезде в другой канал) или `"disconnected"` (оборвался сигналинг).
+из комнаты, например при переезде в другой канал) или `"disconnected"` (оборвался сигналинг либо пропал уже
+поднятый транспорт: UDP до сервера не ходит).
 
 Порядок старта - как `_startSession` в lolka.js: сигналинг, router caps, send-транспорт, produce, отправитель,
 приём (если запрошен). `Player` принадлежит владельцу и переживает сессии: сессия только подключает к нему свой
@@ -23,7 +24,7 @@ from .caps import opus_from_caps, produce_rtp_parameters
 from .player import Player
 from .receive import DEFAULT_MAX_CLOSED_SECTIONS, Receiver, RecvSession, RemoteAudio
 from .signaling import Signaling
-from .transport import SendTransport
+from .transport import DISCONNECTED_GRACE, PeerTransport, SendTransport
 
 _log = logging.getLogger("lolka.voice")
 
@@ -43,6 +44,7 @@ class VoiceSession:
         on_track_ended: Optional[Callable[[str], Any]] = None,
         on_track: Optional[Callable[[RemoteAudio, Any, str], Any]] = None,
         request_timeout: float = 15.0,
+        disconnected_grace: float = DISCONNECTED_GRACE,
     ) -> None:
         init()
         self._endpoint = endpoint
@@ -51,6 +53,7 @@ class VoiceSession:
         self._on_track_ended = on_track_ended
         self._on_track = on_track
         self._request_timeout = request_timeout
+        self._disconnected_grace = disconnected_grace
         self.player: Player = player if player is not None else Player()
         self._own_player = player is None
         self.receiver = Receiver()
@@ -174,7 +177,9 @@ class VoiceSession:
         cname = f"lolka-{random.getrandbits(32):x}"
         params = await self._request("createWebRtcTransport", {"direction": "send", "bwe": False})
         self._check_open()
-        transport = SendTransport("lolka-send", params, self.opus, ssrc, cname)
+        transport = SendTransport(
+            "lolka-send", params, self.opus, ssrc, cname, on_lost=self._on_transport_lost, disconnected_grace=self._disconnected_grace
+        )
         self.send_transport = transport
         await transport.connect(self._request)
         self._check_open()
@@ -205,6 +210,8 @@ class VoiceSession:
                     on_track_ended=self._track_ended,
                     on_error=self._recv_error,
                     max_closed_sections=self.recv_rebuild_threshold,
+                    on_transport_lost=self._on_transport_lost,
+                    disconnected_grace=self._disconnected_grace,
                 )
                 self._recv = session
                 try:
@@ -268,11 +275,18 @@ class VoiceSession:
             except Exception:
                 _log.exception("voice: on_closed failed")
 
+    def _on_transport_lost(self, state: str, transport: PeerTransport) -> None:
+        # поднятый транспорт пропал при живом сигналинге: закрываем сессию так же, как при обрыве сигналинга
+        if self._closed:
+            return
+        _log.warning("voice: transport %s lost (%s), closing session", transport.peer.id, state)
+        self._notify_closed("disconnected")
+
     async def _on_notification(self, method: str, data: dict) -> None:
         _log.debug("voice: notification %s %s", method, data)
         recv = self._recv
         if method == "newProducer":
-            if self._receiving:
+            if self._receiving and not self._close_notified and self._pending_close is None:
                 await self._consume(data.get("producerId"), data.get("userId"), data.get("kind"), data.get("peerId"))
         elif method == "producerClosed":
             if recv is not None and data.get("producerId"):
